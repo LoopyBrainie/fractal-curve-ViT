@@ -1,0 +1,27 @@
+[project]
+name = "fractal-curve-vit"
+version = "0.1.0"
+description = "Reconstruction of fractal-curve-tokenizer. See README.md for status."
+readme = "README.md"
+authors = [
+    { name = "Brra1n0", email = "LamKokMan@outlook.com" }
+]
+requires-python = ">=3.13"
+# Runtime dependencies are intentionally omitted during the refactor phase.
+# Target versions are recorded in README.md under "Planned runtime deps".
+# Add them via `uv add <pkg>` when a migrated module first requires them.
+
+[build-system]
+requires = ["uv_build>=0.12.1,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP"]
+
+[tool.mypy]
+python_version = "3.13"
+ignore_missing_imports = true
