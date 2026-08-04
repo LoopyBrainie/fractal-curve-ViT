@@ -139,6 +139,12 @@ def main() -> int:
             failures += 1
 
     banner("LUT tables — V1 values == V2 values")
+    # TODO(arch-debt): LUT 数值验证缺口 — 有意识的 SKIP
+    #   原因:V1 的 GEOM_MAP_TABLE / NEXT_DIR_TABLE 位于 core/levels_info.py(模块级私有常量),
+    #         V2 已迁移至 core/constants.py 的 HilbertTopologyLUT buffer。此为架构重构,非行为差异。
+    #   信任链:V2 单测 test_hilbert_topology_lut_uses_cloned_tensor 已验证 buffer 内容与原始 LUT 一致。
+    #   决策:不在 V1/V2 等价脚本中强制对比,避免验证脚本耦合 V1 私有结构。
+    #   关闭条件:V1 基准线退役后,此 TODO 自动失效。
     if hasattr(v1_c, "GEOM_MAP_TABLE") and hasattr(v2_c, "GEOM_MAP_TABLE"):
         try:
             torch.testing.assert_close(
