@@ -25,3 +25,21 @@ select = ["E", "F", "I", "W", "UP"]
 [tool.mypy]
 python_version = "3.13"
 ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+# 3D 审查测试套件配置 — 详见 tests/review/README.md
+testpaths = ["tests"]
+markers = [
+    # 三维审查 markers(按 L2/L3/L4 维度)
+    "review_l2_math: L2 数学等价性审查 (FP32 abs≤1e-5 / BF16 rel≤1e-3)",
+    "review_l3_graph: L3 图完整性审查 (graph_break_count==0)",
+    "review_l4_sync: L4 算力与显存同步审查 (零 .item()/.tolist()/cudaSync)",
+]
+addopts = [
+    "-ra",          # 摘要所有非 PASS 结果
+    "--strict-markers",  # 拼错的 marker 名直接报错
+    "--tb=short",   # 失败回溯短输出
+]
+filterwarnings = [
+    "ignore::DeprecationWarning:torch._dynamo.*",
+]
