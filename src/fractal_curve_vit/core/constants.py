@@ -269,6 +269,8 @@ def quadtree_node_count(max_depth: int) -> int:
         1
         >>> quadtree_node_count(4)
         341  # 1 + 4 + 16 + 64 + 256
+        >>> quadtree_node_count(8)
+        87381  # (4^9 - 1) // 3
     """
     return (4 ** (max_depth + 1) - 1) // 3
 

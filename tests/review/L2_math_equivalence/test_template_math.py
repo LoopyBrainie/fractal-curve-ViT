@@ -119,8 +119,9 @@ class TestL2MathEquivalenceShapeStabilizer:
             [v1_stab.get_nearest_bucket(int(x)) for x in k_bf16.tolist()],
             dtype=torch.bfloat16,
         )
+        # V2 API: get_nearest_bucket(Tensor) -> Tensor
         v2_out = torch.tensor(
-            [v2_stab.get_nearest_bucket(int(x)) for x in k_bf16.tolist()],
+            [v2_stab.get_nearest_bucket(torch.tensor(int(x))).item() for x in k_bf16.tolist()],
             dtype=torch.bfloat16,
         )
 

@@ -17,13 +17,15 @@ FractalCurveViT Utilities Layer — Dynamic Shape Stabilizer (PyTorch 2.12 Nativ
 
     压缩效果: |S|: 8185 → 6 (从 O(N) 降至 O(1))
 
-重构核心契约
-------------
+重构核心契约（Goal 2.0 收尾 — 解决残留 tolist 同步）
+------------------------------------------------------
 - 升级为 nn.Module：桶索引通过 register_buffer 注册，自动 .to(device) 迁移
 - 零 lru_cache 装饰参与热路径（详 MODULE_REFACTOR_DECISIONS.md）
-- 零 Python for b in self.buckets.tolist() 循环（替换为 Tensor argmax 索引）
-- 零隐藏 .item() 同步（除非 caller 显式提供 max_len: int）
-- 零 Attention 手动展开（attn mask 通过 SDPA 兼容的 bool 路径处理）
+- Tensor-only API：所有方法签名接受/返回 Tensor（除非 caller 显式提供 Python int）
+- 零 Python for b in self.buckets.tolist() 循环 — 改用 torch.searchsorted
+- 单点 .item()：仅 pad_to_bucket / pad_coordinates 末位内存分配前 1 次 sync
+- 零 Attention 手动展开（attn mask 通过 SDPA 兼容的 [B, bucket] bool 路径）
+- K > bucket 截断支持（target_len = current_len + pad_len 负切片）
 """
 
 from __future__ import annotations
@@ -111,28 +113,10 @@ class ShapeStabilizer(nn.Module):
         self._max_bucket: int = high[-1] if high else low[-1]
 
     # ==================================================================
-    # 桶选择 API（双协议：Python int 与 Tensor）
+    # 桶选择 API（Tensor-only 路径 — torch.searchsorted 原生）
     # ==================================================================
 
-    def get_nearest_bucket(self, k: int) -> int:
-        """获取最小的 b ∈ B，使得 b >= k（Python int 路径）。
-
-        Args:
-            k: 原始 token 数量（Python int）
-
-        Returns:
-            最近的桶大小（Python int）
-
-        Note:
-            这是唯一保留纯 Python 实现的接口。
-            O(1) 时间，因桶已升序；仅适用于 Python int 输入。
-        """
-        for b in self.buckets.tolist():
-            if b >= k:
-                return b
-        return self._max_bucket
-
-    def get_nearest_bucket_tensor(self, k: torch.Tensor) -> torch.Tensor:
+    def get_nearest_bucket(self, k: torch.Tensor) -> torch.Tensor:
         """桶选择的 Tensor 路径（用于 torch.compile 兼容的图内计算）。
 
         数学契约
@@ -142,34 +126,29 @@ class ShapeStabilizer(nn.Module):
 
         关键设计
         --------
-        - 零 Python 循环：使用 argmax(buckets >= k) 找到第一个 True 位置
-        - 零 .item() 同步：全程 Tensor 操作
-        - 零图断裂：合法 Tensor 索引 + torch.where 处理全 False 边界
+        - torch.searchsorted 原生算子：完全支持 torch.compile / CUDA Graph
+        - 零 Python 循环：纯 Tensor op
+        - 零 .item() 同步（除 pad_to_bucket / pad_coordinates 末位 sync 外）
+        - 零图断裂：合法 Tensor 索引处理边界
 
         Args:
-            k: 原始 token 数量 [B] 或 scalar，长度 k.numel() >= 1
+            k: 原始 token 数量 [B] 或 scalar Tensor，长度 k.numel() >= 1
 
         Returns:
             最近的桶大小，shape 与 k 广播一致
         """
         buckets = self.buckets.to(k.device)  # 兼容跨设备输入
-        k_expanded = k.unsqueeze(-1)  # [..., 1]
-        valid_mask = buckets >= k_expanded  # [..., m]
 
-        # argmax 找到第一个 True 的位置（valid_mask 是 bool → .long().argmax）
-        indices = valid_mask.long().argmax(dim=-1)  # [...]
+        # searchsorted 返回 right-most insertion point 的索引
+        # right=False 时：sorted[i-1] < values <= sorted[i]
+        # 对于 k == buckets[i]，返回 i（与"smallest b >= k"语义对齐）
+        idx = torch.searchsorted(buckets, k)  # [...]
 
-        # 边界保护：若 valid_mask 全为 False（k > max_bucket），argmax 默认返回 0
-        # 必须强制修正为最后一个桶索引
-        has_valid = valid_mask.any(dim=-1)  # [...]
-        last_idx = self._num_buckets - 1
-        final_indices = torch.where(
-            has_valid,
-            indices,
-            torch.full_like(indices, last_idx),
-        )
+        # 边界保护：k > max_bucket 时 searchsorted 返回 len(buckets)
+        # 必须 clamp 到最后一个桶索引
+        idx = idx.clamp(max=self._num_buckets - 1)  # [...]
 
-        return buckets[final_indices]  # [...]
+        return buckets[idx]  # [...]
 
     # ==================================================================
     # 核心 Padding 接口
@@ -180,167 +159,150 @@ class ShapeStabilizer(nn.Module):
         tokens: torch.Tensor,
         levels: torch.Tensor,
         lengths: torch.Tensor,
-        max_len: Optional[int] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """将动态形状 padding 到最近的桶。
+        max_len: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """将动态形状 padding 或截断到最近的桶，同时生成 attention mask。
 
         数学变换
         --------
             tokens ∈ R^{B × K × D} → tokens' ∈ R^{B × K_bucket × D}
             levels ∈ Z^{B × K}    → levels' ∈ Z^{B × K_bucket}
             lengths ∈ Z^B          → lengths（不变）
-
-        当 max_len 与最近桶匹配时早返（零 tensor 分配），保持典型
-        forward 路径的开销与原始代码一致。
+            mask   ∈ Bool^{B × K_bucket}  (True = attend, False = pad)
 
         参数模式
         --------
-        - fast path (max_len 提供 & == K_bucket)：跳过全部 padding
-        - tensor path（默认）：全程 Tensor，仅 1 次 lengths.max().item() 同步
-          （当 caller 未提供 max_len Python int 时）
+        - caller 提供 max_len (Tensor)：跳过 lengths.max() 计算，但仍做 K 兜底
+        - caller 不提供：内部 max(lengths.max(), K)（纯 Tensor，零 sync）
+
+        **Defensive K 兜底**：bucket 永远 >= K = tokens.shape[1]。
+        即使 caller 误传 max_len < K，bucket 也会被 max(.) 提升到 K 以上的
+        最近桶，避免静默截断有效 token（分布式训练中难以调试的 footgun）。
+
+        **单点 .item() 策略**：bucket_int = int(bucket.item()) 是函数内唯一
+        D2H sync。所有 F.pad / torch.arange / 切片索引都复用 bucket_int，
+        不触发额外 sync。这是「分配期 sync」而非「控制流 sync」。
+
+        **截断语义（仅 auto-clamp 触发）**：当 K > max_bucket (2048) 时，
+        searchsorted clamp 到 max_bucket，pad_len 变负，沿 dim=1 截断到
+        max_bucket 大小。利用 Python 负切片语义：target_len = current_len + pad_len
+        （pad_len < 0），无需额外 .item()。
 
         Args:
             tokens: [B, K, D] 输入 tokens
-            levels: [B, K] 对应深度（padding 时填 -1）
-            lengths: [B] 有效长度（用于确定 max_len）
-            max_len: 可选 Python int — 已知最大长度时跳过 sync
+            levels: [B, K] 对应深度（padding 时填 -1，截断时丢弃超出部分）
+            lengths: [B] 有效长度（用于生成 mask 与默认 max_len 推导）
+            max_len: 可选 scalar Tensor — 已知最大长度时跳过 lengths.max()
 
         Returns:
-            (tokens_padded, levels_padded, lengths) 三元组
+            (tokens_padded, levels_padded, lengths, attn_mask) 四元组
         """
-        B, K, D = tokens.shape
-
-        # 同步点：仅当 caller 未提供 max_len 时执行 1 次
+        # 1. 确定目标 bucket（Tensor-only 路径）
+        # 默认行为：当 caller 不传 max_len 时，使用 max(lengths.max(), K) 而非 lengths.max()
+        # 这样保证 bucket >= K（tokens 实际长度），避免 lengths < K 时静默截断有效 token。
+        # 当 caller 显式传 max_len，假定其已知 K <= max_len，使用其值。
+        # 后处理 (torch.maximum with K) 仍然对 caller 显式输入做兜底。
         if max_len is None:
-            max_len = int(lengths.max())
-
-        # 纯 Python int 路径决定桶大小（零同步, 零 torch）
-        k_bucket = self.get_nearest_bucket(max_len)
-
-        # 早返：buckets 匹配 K — 零 tensor 分配, 零拷贝
-        if k_bucket == K:
-            return tokens, levels, lengths
-
-        # === Tensor 路径（padding + truncation 统一处理） ===
-        # 关键: k_bucket 与 K 都是 Python int，pad_len 是编译时常量；
-        # 不依赖 Tensor 值，因此不触发图重编译。
-        pad_len = k_bucket - K  # 可能为负（截断）、零（恰好匹配）、正（padding）
-
-        if pad_len > 0:
-            # Padding 路径：拼接全 0 / 全 -1
-            zeros_tokens = torch.zeros(
-                (B, pad_len, D), dtype=tokens.dtype, device=tokens.device
+            # lengths 是 Tensor；tokens.shape[1] 是 Python int，需要 wrap
+            k_default = torch.maximum(
+                lengths.max(),
+                torch.tensor(
+                    tokens.shape[1], device=lengths.device, dtype=lengths.dtype
+                ),
             )
-            neg_one_levels = torch.full(
-                (B, pad_len), -1, dtype=levels.dtype, device=levels.device
-            )
-            tokens_padded = torch.cat([tokens, zeros_tokens], dim=1)
-            levels_padded = torch.cat([levels, neg_one_levels], dim=1)
+            k = k_default
         else:
-            # Truncation 路径：直接切片（零分配）
-            tokens_padded = tokens[:, :k_bucket, :]
-            levels_padded = levels[:, :k_bucket]
-
-        return tokens_padded, levels_padded, lengths
-
-    # ==================================================================
-    # Attention Mask Padding（SDPA 兼容的 bool 路径）
-    # ==================================================================
-
-    def pad_attention_mask(
-        self,
-        mask: Optional[torch.Tensor],
-        lengths: torch.Tensor,
-        k_bucket: int,
-    ) -> torch.Tensor:
-        """Padding Attention Mask 到目标桶大小，确保 padding 区域被屏蔽。
-
-        关键设计
-        --------
-        - bool mask 替代 -inf：在 AMP（混合精度）下 -inf 可能数值溢出；
-          SDPA 对 bool mask 的优化更好（直接短路）
-        - F.pad(value=False)：padding 区域初始为 False（不屏蔽），由
-          后续 lengths 验证逻辑强制设为 True
-
-        Args:
-            mask: [B, 1, K, K] 原 attention mask 或 None
-            lengths: [B] 有效长度
-            k_bucket: 目标桶大小（Python int）
-
-        Returns:
-            mask_padded: [B, 1, K_bucket, K_bucket] 布尔类型
-        """
-        device = lengths.device
-        K = mask.shape[-1] if mask is not None else int(lengths.shape[0])
-        pad_len = k_bucket - K
-
-        # 显式长度校验：避免 silent broadcast 错位
-        if mask is not None and lengths.shape[0] != mask.shape[0]:
-            raise ValueError(
-                f"lengths.shape[0]={lengths.shape[0]} != mask.shape[0]={mask.shape[0]}"
+            # caller 显式提供 max_len，仍做 max(.) 兜底（防御性）
+            k = torch.maximum(
+                max_len,
+                torch.tensor(
+                    tokens.shape[1], device=max_len.device, dtype=max_len.dtype
+                ),
             )
+        bucket = self.get_nearest_bucket(k)  # scalar Tensor
 
-        # 构建 position 索引 [1, 1, K_bucket]
-        j_indices = torch.arange(k_bucket, device=device).view(1, 1, k_bucket)
-        k_indices = torch.arange(k_bucket, device=device).view(1, k_bucket, 1)
-        lengths_3d = lengths.view(-1, 1, 1)  # [B, 1, 1]
+        # 2. 唯一 D2H sync：bucket → Python int 用于所有后续内存分配
+        bucket_int = int(bucket.item())
+        current_len = tokens.shape[1]
+        pad_len = bucket_int - current_len  # Python int (正/零/负)
 
-        # padding 区域 mask：j >= L_b 或 k >= L_b
-        padding_mask = (j_indices >= lengths_3d) | (k_indices >= lengths_3d)
-        padding_mask = padding_mask.unsqueeze(1)  # [B, 1, K_bucket, K_bucket]
+        # 3. 三向分支：pad / truncate / no-op
+        if pad_len > 0:
+            # Padding：F.pad 在最后两维 (L, D) 上右侧补零
+            tokens_p = torch.nn.functional.pad(tokens, (0, 0, 0, pad_len))
+            levels_p = torch.nn.functional.pad(levels, (0, pad_len), value=-1)
+        elif pad_len < 0:
+            # 截断：target_len = current_len + pad_len 复用已计算的 pad_len
+            target_len = current_len + pad_len  # == bucket_int
+            tokens_p = tokens[:, :target_len]
+            levels_p = levels[:, :target_len]
+        else:
+            tokens_p, levels_p = tokens, levels
 
-        if mask is not None:
-            mask_padded = torch.nn.functional.pad(
-                mask, (0, pad_len, 0, pad_len), value=False
-            )
-            # 合并原 mask 与 padding mask（OR 逻辑）
-            return mask_padded | padding_mask
+        # 4. Attention mask: [B, bucket] bool
+        #    positions < lengths[:, None]，避免显式 .item() 触发 arange sync
+        positions = torch.arange(bucket_int, device=lengths.device, dtype=lengths.dtype)
+        attn_mask = positions < lengths.unsqueeze(1)  # [B, bucket_int]
 
-        return padding_mask
+        return tokens_p, levels_p, lengths, attn_mask
 
     # ==================================================================
-    # Hilbert 坐标 Padding
+    # Hilbert 坐标 Padding（与 pad_to_bucket 一致的单点 .item() 模式）
     # ==================================================================
 
     def pad_coordinates(
         self,
         coordinates: torch.Tensor,
         levels: torch.Tensor,
-        k_bucket: int,
+        k_bucket: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """对 Hilbert 坐标和深度进行 Padding。
+        """对 Hilbert 坐标和深度进行 Padding 或截断。
 
         关键约束
         --------
         - 坐标 padding = (0, 0)：防止 RoPE 在无效位置产生 NaN 频率
         - 深度 padding = -1：作为无效深度 sentinel（与 LevelsInfo 约定一致）
+        - 截断语义与 pad_to_bucket 一致：target_len = current_len + pad_len
+
+        **单点 .item() 策略**：bucket_int = int(k_bucket.item()) 是函数内
+        唯一 D2H sync（与 pad_to_bucket 同模式）。后续所有内存分配复用
+        bucket_int，零额外 sync。
+
+        **未来扩展点**：与 pad_to_bucket 的 bucket 复用时，caller 可直接
+        传入 `get_nearest_bucket` 返回的 Tensor，避免重复 .item()。
 
         Args:
-            coordinates: [B, K, 2] Hilbert 坐标 (x, y)
+            coordinates: [B, K, C] Hilbert 坐标（典型 C=2 for 2D）
             levels: [B, K] 对应深度
-            k_bucket: 目标桶大小（Python int）
+            k_bucket: scalar Tensor，目标桶大小（来自 get_nearest_bucket）
 
         Returns:
-            (coords_padded, levels_padded)
+            (coords_padded, levels_padded) 二元组
         """
-        K = coordinates.shape[1]
-        pad_len = k_bucket - K
+        # 唯一 D2H sync
+        bucket_int = int(k_bucket.item())
+        current_len = coordinates.shape[1]
+        pad_len = bucket_int - current_len  # Python int (正/零/负)
         B = coordinates.shape[0]
         device = coordinates.device
 
-        if pad_len <= 0:
-            # 截断或恰好匹配 — 直接切片
-            return coordinates[:, :k_bucket, :], levels[:, :k_bucket]
-
-        # 坐标 padding 使用原点 (0, 0)
-        coord_padding = torch.zeros((B, pad_len, 2), device=device)
-        coords_padded = torch.cat([coordinates, coord_padding], dim=1)[:, :k_bucket, :]
-
-        # 深度 padding 使用 -1
-        depth_padding = torch.full(
-            (B, pad_len), -1, device=device, dtype=levels.dtype
-        )
-        levels_padded = torch.cat([levels, depth_padding], dim=1)[:, :k_bucket]
+        # 三向分支：pad / truncate / no-op
+        if pad_len > 0:
+            # 坐标 padding 使用原点 (0, 0)，维度 (B, pad_len, C)
+            coord_padding = torch.zeros((B, pad_len, coordinates.shape[-1]), device=device)
+            coords_padded = torch.cat([coordinates, coord_padding], dim=1)[:, :bucket_int, :]
+            # 深度 padding 使用 -1
+            depth_padding = torch.full(
+                (B, pad_len), -1, device=device, dtype=levels.dtype
+            )
+            levels_padded = torch.cat([levels, depth_padding], dim=1)[:, :bucket_int]
+        elif pad_len < 0:
+            # 截断：复用已计算的 pad_len
+            target_len = current_len + pad_len  # == bucket_int
+            coords_padded = coordinates[:, :target_len, :]
+            levels_padded = levels[:, :target_len]
+        else:
+            coords_padded, levels_padded = coordinates, levels
 
         return coords_padded, levels_padded
 
