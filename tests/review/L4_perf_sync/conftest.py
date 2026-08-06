@@ -52,11 +52,17 @@ class SyncReport:
 
 
 def _record_caller(report: SyncReport, api_name: str) -> None:
-    """记录调用方函数名(供测试侧区分 debug vs forward)。"""
+    """记录调用方函数名(供测试侧区分 debug vs forward)。
+
+    Stack 帧:
+    - frame 0: _record_caller (当前)
+    - frame 1: item_wrapper / tolist_wrapper(被 patch 后的方法)
+    - frame 2: 真正的 caller(如 extra_repr / forward / _forward_like)
+    """
     frame = inspect.currentframe()
-    if frame is None or frame.f_back is None:
+    if frame is None or frame.f_back is None or frame.f_back.f_back is None:
         return
-    caller_func = frame.f_back.f_code.co_name
+    caller_func = frame.f_back.f_back.f_code.co_name
     report.forward_path_calls.append((api_name, caller_func))
 
 

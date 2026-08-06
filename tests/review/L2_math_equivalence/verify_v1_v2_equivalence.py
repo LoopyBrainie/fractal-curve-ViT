@@ -101,19 +101,32 @@ def main() -> int:
 
     # V1 签名 (tokens, levels, lengths) — 不接受 max_len
     t1, l1, _ = v1_stab.pad_to_bucket(tokens_v1, levels, lengths)
-    # V2 签名 (tokens, levels, lengths, max_len=None) → 4-tuple,前 3 与 V1 等价
-    # V2 默认行为: max(lengths.max(), K) = max(100, 100) = 100,bucket=128,与 V1 一致
+    # V2 签名 (tokens, levels, lengths, max_len=None) → 4-tuple
+    # L3 重构后:V2 输出 fixed max_bucket=2048 形状,V1 输出 nearest-bucket=128 形状
+    # 数值等价性:切片 V2 输出到 V1 形状再比较(行为契约改变,但前 128 个 token/level 值相同)
     t2, l2, _, _ = v2_stab.pad_to_bucket(tokens_v2, levels, lengths)
+    # 切片 V2 到 V1 形状
+    v1_out_len = t1.shape[1]  # 128
+    t2_sliced = t2[:, :v1_out_len, :]
+    l2_sliced = l2[:, :v1_out_len]
+    if not check(
+        t1.shape == t2_sliced.shape,
+        f"V1 shape={tuple(t1.shape)} vs V2 切片后 shape={tuple(t2_sliced.shape)} (期望一致)",
+    ):
+        failures += 1
     try:
-        torch.testing.assert_close(t2, t1, atol=FP32_ATOL, rtol=FP32_RTOL)
-        if not check(True, f"pad_to_bucket tokens FP32 一致:shape={tuple(t2.shape)}"):
+        torch.testing.assert_close(t2_sliced, t1, atol=FP32_ATOL, rtol=FP32_RTOL)
+        if not check(
+            True,
+            f"pad_to_bucket tokens FP32 等价(V2 切片到 V1 形状):V1={tuple(t1.shape)}, V2={tuple(t2.shape)}",
+        ):
             failures += 1
     except AssertionError as e:
         if not check(False, f"pad_to_bucket tokens FP32 不一致: {str(e)[:100]}"):
             failures += 1
     try:
-        torch.testing.assert_close(l2, l1, atol=FP32_ATOL, rtol=FP32_RTOL)
-        if not check(True, "pad_to_bucket levels FP32 一致"):
+        torch.testing.assert_close(l2_sliced, l1, atol=FP32_ATOL, rtol=FP32_RTOL)
+        if not check(True, "pad_to_bucket levels FP32 等价(V2 切片到 V1 形状)"):
             failures += 1
     except AssertionError as e:
         if not check(False, f"pad_to_bucket levels FP32: {str(e)[:100]}"):

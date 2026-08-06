@@ -58,8 +58,13 @@ class TestL4SyncDisciplineShapeStabilizer:
     """L4 — ShapeStabilizer Tensor 路径零隐式同步(已迁移模块示例)。
 
     验证核心契约:
-    - get_nearest_bucket_tensor 路径零 .item() / .tolist() 命中
-    - pad_to_bucket 路径零 sync 命中(纯 Tensor 操作)
+    - get_nearest_bucket 路径零 .item() / .tolist() 命中  # V2 无 _tensor 后缀
+    - pad_to_bucket 路径零 sync 命中(L3 重构后 fixed max_bucket 输出)
+
+    V2 API:
+    - ShapeStabilizer.get_nearest_bucket(k: Tensor) → Tensor
+    - ShapeStabilizer.pad_to_bucket(tokens, levels, lengths, max_len=Tensor)
+      → 4-tuple (tokens_p, levels_p, lengths, attn_mask)
     """
 
     def test_tensor_bucket_selection_zero_sync(
@@ -72,7 +77,8 @@ class TestL4SyncDisciplineShapeStabilizer:
         k = _make_k_input()
 
         with sync_detector() as report:
-            _ = stabilizer.get_nearest_bucket_tensor(k)
+            # V2 API: get_nearest_bucket (Tensor-only,无 _tensor 后缀)
+            _ = stabilizer.get_nearest_bucket(k)
 
         assert report.total_sync_hits <= tolerance_config["SYNC_HIT_MAX"], (
             f"sync_detector 命中 {report.total_sync_hits} 次 "
@@ -86,7 +92,7 @@ class TestL4SyncDisciplineShapeStabilizer:
         sync_detector,
         tolerance_config,
     ) -> None:
-        """pad_to_bucket(max_len=已知):0 同步点(caller 提供 Python int)。"""
+        """pad_to_bucket(max_len=已知 Tensor):0 同步点(L3 重构后契约)。"""
         import torch
 
         stabilizer = _make_stabilizer()
@@ -96,8 +102,9 @@ class TestL4SyncDisciplineShapeStabilizer:
         lengths = torch.tensor([100, 100])
 
         with sync_detector() as report:
-            t, l, ln = stabilizer.pad_to_bucket(
-                tokens, levels, lengths, max_len=100
+            # V2 API: pad_to_bucket 返回 4-tuple (L3 重构后 fixed max_bucket 输出)
+            _t, _l, _ln, _mask = stabilizer.pad_to_bucket(
+                tokens, levels, lengths, max_len=torch.tensor(128)
             )
 
         assert report.total_sync_hits <= tolerance_config["SYNC_HIT_MAX"], (
@@ -177,10 +184,11 @@ class TestL4FixtureSanity:
         """sync_detector 必须能捕获 .item() 调用。"""
         import torch
 
+        # .item() 需 scalar tensor,用 [0] 提取
         x = torch.tensor([1.0, 2.0, 3.0])
 
         with sync_detector() as report:
-            _ = x.item()  # 故意触发 .item()
+            _ = x[0].item()  # 故意触发 .item()
             _ = x.tolist()  # 故意触发 .tolist()
 
         assert report.item_count >= 1

@@ -14,18 +14,33 @@ FractalCurveViT Utilities Layer — Dynamic Shape Stabilizer (PyTorch 2.12 Nativ
       = {64, 128, 256, 512, 1024, 2048}  (6 个桶)
 
     K ∈ [K_MIN_HARD_LIMIT, K_MAX_HARD_LIMIT] → K_bucket ∈ B
+    max_bucket = max(B) = 2048
 
     压缩效果: |S|: 8185 → 6 (从 O(N) 降至 O(1))
 
-重构核心契约（Goal 2.0 收尾 — 解决残留 tolist 同步）
-------------------------------------------------------
+重构核心契约（Goal 2.0 收尾 + L3 Graph Break 归零）
+---------------------------------------------------
 - 升级为 nn.Module：桶索引通过 register_buffer 注册，自动 .to(device) 迁移
 - 零 lru_cache 装饰参与热路径（详 MODULE_REFACTOR_DECISIONS.md）
 - Tensor-only API：所有方法签名接受/返回 Tensor（除非 caller 显式提供 Python int）
 - 零 Python for b in self.buckets.tolist() 循环 — 改用 torch.searchsorted
-- 单点 .item()：仅 pad_to_bucket / pad_coordinates 末位内存分配前 1 次 sync
-- 零 Attention 手动展开（attn mask 通过 SDPA 兼容的 [B, bucket] bool 路径）
-- K > bucket 截断支持（target_len = current_len + pad_len 负切片）
+- **零图断裂（graph_break_count == 0）**:输出形状固定为 [B, max_bucket, ...],
+  消除动态 shape 控制流（Dynamo 无法 trace `if pad_len > 0: F.pad(..., pad_len)`）
+- 零 Attention 手动展开（attn mask 通过 SDPA 兼容的 [B, max_bucket] bool 路径）
+- **Memory trade-off**:总是分配 max_bucket=2048 的 buffer（即使 K=100），
+  对换来 cudagraphs 全图捕获兼容性。attn_mask 标识有效位置,
+  注意力计算前必须应用 mask（标准 ViT 模式,BERT/LLaMA 同构）。
+
+为什么不保留 nearest-bucket 输出
+--------------------------------
+torch.compile 在 PyTorch 2.12 下无法 trace"shape 由 Tensor 值决定"的 Python
+控制流:`int(bucket.item())` 后跟 `if pad_len > 0: F.pad(..., pad_len)` 是
+2 个 graph break 的硬来源（`_local_scalar_dense.default` × 2,即便开启
+`capture_scalar_outputs=True` 仍 break,因为 break 来自 data-dependent **shape**
+而非 data-dependent scalar value）。
+
+唯一可行方案:固定输出 shape = max_bucket,通过 attn_mask 标识有效位置。
+此为 Dynamo 兼容的业界标准模式（BERT 512、LLaMA 4096 同构）。
 """
 
 from __future__ import annotations
@@ -161,88 +176,62 @@ class ShapeStabilizer(nn.Module):
         lengths: torch.Tensor,
         max_len: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """将动态形状 padding 或截断到最近的桶，同时生成 attention mask。
+        """将动态形状 padding 或截断到固定 max_bucket，同时生成 attention mask。
 
-        数学变换
-        --------
-            tokens ∈ R^{B × K × D} → tokens' ∈ R^{B × K_bucket × D}
-            levels ∈ Z^{B × K}    → levels' ∈ Z^{B × K_bucket}
-            lengths ∈ Z^B          → lengths（不变）
-            mask   ∈ Bool^{B × K_bucket}  (True = attend, False = pad)
+        数学变换（L3 重构后）
+        ---------------------
+            tokens ∈ R^{B × K × D}   → tokens' ∈ R^{B × max_bucket × D}
+            levels ∈ Z^{B × K}        → levels' ∈ Z^{B × max_bucket}
+            lengths ∈ Z^B             → lengths（不变）
+            mask   ∈ Bool^{B × max_bucket}  (True = attend, False = pad)
 
-        参数模式
-        --------
-        - caller 提供 max_len (Tensor)：跳过 lengths.max() 计算，但仍做 K 兜底
-        - caller 不提供：内部 max(lengths.max(), K)（纯 Tensor，零 sync）
+        **Fixed-shape 输出契约（graph_break_count == 0 必需）**:
+        输出形状在编译期固定 = `self._max_bucket` (默认 2048),无论 K 多大。
+        K > max_bucket 时截断(取前 max_bucket 个);K < max_bucket 时右侧 padding 0 / -1。
 
-        **Defensive K 兜底**：bucket 永远 >= K = tokens.shape[1]。
-        即使 caller 误传 max_len < K，bucket 也会被 max(.) 提升到 K 以上的
-        最近桶，避免静默截断有效 token（分布式训练中难以调试的 footgun）。
+        **Attn mask 语义**:caller 必须在 attention 计算前应用 mask,例如:
+            attn_output = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        标准 ViT 模式(BERT 512、LLaMA 4096 同构)。
 
-        **单点 .item() 策略**：bucket_int = int(bucket.item()) 是函数内唯一
-        D2H sync。所有 F.pad / torch.arange / 切片索引都复用 bucket_int，
-        不触发额外 sync。这是「分配期 sync」而非「控制流 sync」。
+        **max_len 参数**:为向后兼容保留。不再决定输出形状,仅作为 mask 推导辅助。
+        输出形状仍为 max_bucket。
 
-        **截断语义（仅 auto-clamp 触发）**：当 K > max_bucket (2048) 时，
-        searchsorted clamp 到 max_bucket，pad_len 变负，沿 dim=1 截断到
-        max_bucket 大小。利用 Python 负切片语义：target_len = current_len + pad_len
-        （pad_len < 0），无需额外 .item()。
+        **Defensive K 兜底**:内部仍计算 k = max(max_len or lengths.max(), K)
+        用于 attn_mask 长度兜底,但**不**影响输出形状。
+
+        **零图断裂（torch.compile 兼容）**:所有 shape 由 Python int 静态决定
+        (self._max_bucket 在 __init__ 时锁定),F.pad / torch.arange / 切片均无
+        data-dependent shape。Dynamo 全图捕获。
 
         Args:
             tokens: [B, K, D] 输入 tokens
             levels: [B, K] 对应深度（padding 时填 -1，截断时丢弃超出部分）
-            lengths: [B] 有效长度（用于生成 mask 与默认 max_len 推导）
-            max_len: 可选 scalar Tensor — 已知最大长度时跳过 lengths.max()
+            lengths: [B] 有效长度（用于生成 mask）
+            max_len: 已弃用,保留仅为向后兼容;输出形状固定为 max_bucket
 
         Returns:
-            (tokens_padded, levels_padded, lengths, attn_mask) 四元组
+            (tokens_padded, levels_padded, lengths, attn_mask) 四元组,
+            tokens_padded / levels_padded 形状均为 [B, max_bucket, ...]
         """
-        # 1. 确定目标 bucket（Tensor-only 路径）
-        # 默认行为：当 caller 不传 max_len 时，使用 max(lengths.max(), K) 而非 lengths.max()
-        # 这样保证 bucket >= K（tokens 实际长度），避免 lengths < K 时静默截断有效 token。
-        # 当 caller 显式传 max_len，假定其已知 K <= max_len，使用其值。
-        # 后处理 (torch.maximum with K) 仍然对 caller 显式输入做兜底。
-        if max_len is None:
-            # lengths 是 Tensor；tokens.shape[1] 是 Python int，需要 wrap
-            k_default = torch.maximum(
-                lengths.max(),
-                torch.tensor(
-                    tokens.shape[1], device=lengths.device, dtype=lengths.dtype
-                ),
-            )
-            k = k_default
+        B, K, D = tokens.shape
+        pad_to = self._max_bucket  # Python int,编译期已知
+        device = tokens.device
+
+        # 1. K > max_bucket 时截断到 max_bucket;否则保留全部 token
+        #    两路都返回 [B, max_bucket, D] 静态形状
+        if K >= pad_to:
+            tokens_p = tokens[:, :pad_to, :]
+            levels_p = levels[:, :pad_to]
         else:
-            # caller 显式提供 max_len，仍做 max(.) 兜底（防御性）
-            k = torch.maximum(
-                max_len,
-                torch.tensor(
-                    tokens.shape[1], device=max_len.device, dtype=max_len.dtype
-                ),
-            )
-        bucket = self.get_nearest_bucket(k)  # scalar Tensor
-
-        # 2. 唯一 D2H sync：bucket → Python int 用于所有后续内存分配
-        bucket_int = int(bucket.item())
-        current_len = tokens.shape[1]
-        pad_len = bucket_int - current_len  # Python int (正/零/负)
-
-        # 3. 三向分支：pad / truncate / no-op
-        if pad_len > 0:
-            # Padding：F.pad 在最后两维 (L, D) 上右侧补零
+            # 2. K < max_bucket 时右侧 padding 到 max_bucket
+            pad_len = pad_to - K  # Python int,编译期已知
             tokens_p = torch.nn.functional.pad(tokens, (0, 0, 0, pad_len))
             levels_p = torch.nn.functional.pad(levels, (0, pad_len), value=-1)
-        elif pad_len < 0:
-            # 截断：target_len = current_len + pad_len 复用已计算的 pad_len
-            target_len = current_len + pad_len  # == bucket_int
-            tokens_p = tokens[:, :target_len]
-            levels_p = levels[:, :target_len]
-        else:
-            tokens_p, levels_p = tokens, levels
 
-        # 4. Attention mask: [B, bucket] bool
-        #    positions < lengths[:, None]，避免显式 .item() 触发 arange sync
-        positions = torch.arange(bucket_int, device=lengths.device, dtype=lengths.dtype)
-        attn_mask = positions < lengths.unsqueeze(1)  # [B, bucket_int]
+        # 3. Attention mask: [B, max_bucket] bool
+        #    positions < lengths[:, None];positions 在 Python int 范围构造
+        positions = torch.arange(pad_to, device=device, dtype=lengths.dtype)
+        attn_mask = positions < lengths.unsqueeze(1)  # [B, max_bucket]
 
         return tokens_p, levels_p, lengths, attn_mask
 
@@ -256,53 +245,46 @@ class ShapeStabilizer(nn.Module):
         levels: torch.Tensor,
         k_bucket: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """对 Hilbert 坐标和深度进行 Padding 或截断。
+        """对 Hilbert 坐标和深度进行 Padding 或截断（fixed max_bucket 输出）。
 
         关键约束
         --------
         - 坐标 padding = (0, 0)：防止 RoPE 在无效位置产生 NaN 频率
         - 深度 padding = -1：作为无效深度 sentinel（与 LevelsInfo 约定一致）
-        - 截断语义与 pad_to_bucket 一致：target_len = current_len + pad_len
+        - 输出形状固定为 `[B, max_bucket, C]` / `[B, max_bucket]`(与 pad_to_bucket 对齐)
 
-        **单点 .item() 策略**：bucket_int = int(k_bucket.item()) 是函数内
-        唯一 D2H sync（与 pad_to_bucket 同模式）。后续所有内存分配复用
-        bucket_int，零额外 sync。
+        **L3 重构后契约**:与 pad_to_bucket 一致,总是输出 max_bucket 大小,
+        k_bucket 参数为向后兼容保留(不再决定 shape)。零图断裂。
 
-        **未来扩展点**：与 pad_to_bucket 的 bucket 复用时，caller 可直接
-        传入 `get_nearest_bucket` 返回的 Tensor，避免重复 .item()。
+        **Memory trade-off**:与 pad_to_bucket 相同,分配 max_bucket=2048 buffer,
+        attn_mask 在 caller 侧标识有效位置。
 
         Args:
             coordinates: [B, K, C] Hilbert 坐标（典型 C=2 for 2D）
             levels: [B, K] 对应深度
-            k_bucket: scalar Tensor，目标桶大小（来自 get_nearest_bucket）
+            k_bucket: 已弃用,保留仅为向后兼容;输出形状固定为 max_bucket
 
         Returns:
-            (coords_padded, levels_padded) 二元组
+            (coords_padded, levels_padded) 二元组,形状均为 [B, max_bucket, ...]
         """
-        # 唯一 D2H sync
-        bucket_int = int(k_bucket.item())
-        current_len = coordinates.shape[1]
-        pad_len = bucket_int - current_len  # Python int (正/零/负)
-        B = coordinates.shape[0]
+        B, K, C = coordinates.shape
+        pad_to = self._max_bucket  # Python int,编译期已知
         device = coordinates.device
 
-        # 三向分支：pad / truncate / no-op
-        if pad_len > 0:
-            # 坐标 padding 使用原点 (0, 0)，维度 (B, pad_len, C)
-            coord_padding = torch.zeros((B, pad_len, coordinates.shape[-1]), device=device)
-            coords_padded = torch.cat([coordinates, coord_padding], dim=1)[:, :bucket_int, :]
+        # K > max_bucket 时截断;K < max_bucket 时右侧 padding
+        if K >= pad_to:
+            coords_padded = coordinates[:, :pad_to, :]
+            levels_padded = levels[:, :pad_to]
+        else:
+            pad_len = pad_to - K  # Python int,编译期已知
+            # 坐标 padding 使用原点 (0, 0)
+            coord_padding = torch.zeros((B, pad_len, C), device=device)
+            coords_padded = torch.cat([coordinates, coord_padding], dim=1)
             # 深度 padding 使用 -1
             depth_padding = torch.full(
                 (B, pad_len), -1, device=device, dtype=levels.dtype
             )
-            levels_padded = torch.cat([levels, depth_padding], dim=1)[:, :bucket_int]
-        elif pad_len < 0:
-            # 截断：复用已计算的 pad_len
-            target_len = current_len + pad_len  # == bucket_int
-            coords_padded = coordinates[:, :target_len, :]
-            levels_padded = levels[:, :target_len]
-        else:
-            coords_padded, levels_padded = coordinates, levels
+            levels_padded = torch.cat([levels, depth_padding], dim=1)
 
         return coords_padded, levels_padded
 

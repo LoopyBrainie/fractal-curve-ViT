@@ -55,7 +55,12 @@ def _make_k_input():
 
 
 class TestL3GraphIntegrityShapeStabilizer:
-    """L3 — ShapeStabilizer Tensor 路径零图断裂(以已迁移模块为示例)。"""
+    """L3 — ShapeStabilizer Tensor 路径零图断裂(以已迁移模块为示例)。
+
+    当前 V2 API:
+    - ShapeStabilizer.get_nearest_bucket(k: Tensor) → Tensor  # 无 _tensor 后缀
+    - ShapeStabilizer.pad_to_bucket(...) → 4-tuple  # L3 重构后 fixed max_bucket 输出
+    """
 
     def test_get_nearest_bucket_tensor_zero_break(
         self,
@@ -66,7 +71,8 @@ class TestL3GraphIntegrityShapeStabilizer:
         stabilizer = _make_stabilizer()
         k = _make_k_input()
 
-        explanation = dynamo_explain(stabilizer.get_nearest_bucket_tensor, k)
+        # V2 API: get_nearest_bucket (Tensor-only,无 _tensor 后缀)
+        explanation = dynamo_explain(stabilizer.get_nearest_bucket, k)
 
         assert explanation.graph_break_count == tolerance_config["GRAPH_BREAK_MAX"], (
             f"graph_break_count={explanation.graph_break_count} > "
@@ -83,7 +89,7 @@ class TestL3GraphIntegrityShapeStabilizer:
         stabilizer = _make_stabilizer()
         k = _make_k_input()
 
-        explanation = dynamo_explain(stabilizer.get_nearest_bucket_tensor, k)
+        explanation = dynamo_explain(stabilizer.get_nearest_bucket, k)
 
         assert explanation.graph_count == tolerance_config["GRAPH_COUNT_EXPECTED"], (
             f"graph_count={explanation.graph_count} != "
@@ -113,7 +119,7 @@ class TestL3GraphIntegrityForbiddenPatterns:
 
         stabilizer = _make_stabilizer()
         k = torch.tensor([100, 250])
-        explanation = dynamo_explain(stabilizer.get_nearest_bucket_tensor, k)
+        explanation = dynamo_explain(stabilizer.get_nearest_bucket, k)
 
         if hasattr(explanation, "graph_break_reasons"):
             reasons = explanation.graph_break_reasons or []
@@ -130,7 +136,7 @@ class TestL3GraphIntegrityForbiddenPatterns:
 
         stabilizer = _make_stabilizer()
         k = torch.tensor([100, 250])
-        explanation = dynamo_explain(stabilizer.get_nearest_bucket_tensor, k)
+        explanation = dynamo_explain(stabilizer.get_nearest_bucket, k)
 
         if hasattr(explanation, "graph_break_reasons"):
             reasons = explanation.graph_break_reasons or []

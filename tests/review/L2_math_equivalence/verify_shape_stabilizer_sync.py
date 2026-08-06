@@ -1,13 +1,20 @@
 """运行时验证 — ShapeStabilizer forward 路径零 .item()/.tolist() 同步.
 
-V2 重构后:
+V2 重构后(L3 Graph Break 归零):
 - get_nearest_bucket: Tensor-only API (torch.searchsorted),零 sync
-- pad_to_bucket: 单点 .item()（用于 F.pad 内存分配），无 tolist
-- pad_coordinates: 单点 .item()（用于 F.pad 内存分配），无 tolist
+- pad_to_bucket: **零 sync**（fixed max_bucket 输出，shape 在编译期已知）
+- pad_coordinates: **零 sync**（fixed max_bucket 输出）
 - pad_attention_mask: 已删除（mask 由 pad_to_bucket 返回）
 
 执行:`python tests/review/L2_math_equivalence/verify_shape_stabilizer_sync.py`
 退出码:0 = PASS,非 0 = FAIL。
+
+L3 重构契约变更记录（vs Goal 2.0 收尾版）:
+- 旧契约:pad_to_bucket / pad_coordinates 末位 1 次 .item()（用于 F.pad 内存分配）
+- 新契约:**零** .item()/.tolist()/.cpu()/.numpy()
+- 原因:PyTorch 2.12 torch.compile 无法 trace"shape 由 Tensor 值决定"的 Python 控制流,
+       fixed-shape 输出是消除 graph break 的唯一可行方案
+- Memory trade-off:总分配 max_bucket=2048 buffer;attn_mask 标识有效位置
 """
 from __future__ import annotations
 
@@ -76,8 +83,8 @@ def main() -> int:
             failures += 1
         print(f"    output: {out.tolist()}")
 
-        # 2. pad_to_bucket fast path (max_len 提供 + K == bucket) — 1 sync (单点 .item)
-        banner("pad_to_bucket(max_len=tensor(128), K=128) — fast path (新契约:1 .item, 0 tolist)")
+        # 2. pad_to_bucket fast path (max_len 提供 + K == bucket) — L3 重构后零 sync
+        banner("pad_to_bucket(max_len=tensor(128), K=128) — fast path (L3 契约:0 .item, 0 tolist)")
         counters.update({"item": 0, "tolist": 0, "caller_in_forward": []})
         B, K, D = 2, 128, 64
         tokens = torch.randn(B, K, D)
@@ -89,33 +96,33 @@ def main() -> int:
         )
         print(f"    .item()={counters['item']}, .tolist()={counters['tolist']}")
         if not check(
-            counters["item"] == 1 and counters["tolist"] == 0,
-            f"fast path 单点 .item() 契约; 实际 .item()={counters['item']}, .tolist()={counters['tolist']}",
+            counters["item"] == 0 and counters["tolist"] == 0,
+            f"fast path 零 sync (L3 契约); 实际 .item()={counters['item']}, .tolist()={counters['tolist']}",
         ):
             failures += 1
 
-        # 3. pad_to_bucket slow path — 1 次 .item() (bucket_int 提取),0 tolist
-        banner("pad_to_bucket(K=100, lengths=[50,80]) — slow path (期望 1 .item, 0 tolist)")
+        # 3. pad_to_bucket slow path — L3 重构后零 sync (fixed max_bucket 输出)
+        banner("pad_to_bucket(K=100, lengths=[50,80]) — slow path (L3 契约:0 .item, 0 tolist)")
         counters.update({"item": 0, "tolist": 0, "caller_in_forward": []})
         lengths2 = torch.tensor([50, 80])
-        # K=100, default k = max(lengths.max()=80, K=100) = 100, bucket=128
+        # L3 重构后:输出固定 max_bucket=2048,不再需要 .item() 提取 bucket_int
         t_out2, l_out2, ln_out2, m_out2 = stab.pad_to_bucket(
             torch.randn(2, 100, 16), torch.ones(2, 100, dtype=torch.long), lengths2
         )
         print(f"    .item()={counters['item']}, .tolist()={counters['tolist']}")
         if not check(
-            counters["item"] == 1,
-            f"slow path 1 次 .item() (bucket.item 用于内存分配); 实际 .item()={counters['item']}",
+            counters["item"] == 0,
+            f"slow path 零 sync (L3 契约); 实际 .item()={counters['item']}",
         ):
             failures += 1
         if not check(
             counters["tolist"] == 0,
-            f"slow path 0 tolist (searchsorted 替代 tolist 路径); 实际 .tolist()={counters['tolist']}",
+            f"slow path 0 tolist; 实际 .tolist()={counters['tolist']}",
         ):
             failures += 1
 
-        # 4. pad_coordinates — 1 次 .item() (内存分配),0 tolist
-        banner("pad_coordinates(coords, levels, k_bucket=tensor(8))(期望 1 .item, 0 tolist)")
+        # 4. pad_coordinates — L3 重构后零 sync
+        banner("pad_coordinates(coords, levels, k_bucket=tensor(8))(L3 契约:0 .item, 0 tolist)")
         counters.update({"item": 0, "tolist": 0, "caller_in_forward": []})
         coords = torch.tensor([[[1, 2], [3, 4], [5, 6]]])
         c_out, lv_out = stab.pad_coordinates(
@@ -123,8 +130,8 @@ def main() -> int:
         )
         print(f"    .item()={counters['item']}, .tolist()={counters['tolist']}")
         if not check(
-            counters["item"] == 1 and counters["tolist"] == 0,
-            f"pad_coordinates: .item()={counters['item']}, .tolist()={counters['tolist']} (期望 1, 0)",
+            counters["item"] == 0 and counters["tolist"] == 0,
+            f"pad_coordinates: .item()={counters['item']}, .tolist()={counters['tolist']} (L3 期望 0, 0)",
         ):
             failures += 1
 
@@ -159,13 +166,13 @@ def main() -> int:
         failures += 1
 
     src_pad = inspect.getsource(stab.pad_to_bucket)
-    # 源码全文(含 docstring)中 .item( 出现次数允许包含 docstring 内的提及;
-    # 真实运行时次数由上面 fast/slow path 测试保证 == 1
+    # L3 重构后:pad_to_bucket 代码体内不再调用 .item() / .tolist()
+    # 全部 shape 由 Python int (self._max_bucket) 静态决定
     item_count = src_pad.count(".item(")
     tolist_count = src_pad.count(".tolist(")
     if not check(
-        item_count >= 1 and tolist_count == 0,
-        f"pad_to_bucket 源码含 .item() (含 docstring 提及); 实际 .item()={item_count}, .tolist()={tolist_count} (运行时由 counters 保证 == 1)",
+        item_count == 0 and tolist_count == 0,
+        f"pad_to_bucket 源码无 .item/.tolist (L3 契约); 实际 .item()={item_count}, .tolist()={tolist_count}",
     ):
         failures += 1
 
@@ -183,8 +190,8 @@ def main() -> int:
     item_count_c = code_only_coords.count(".item(")
     tolist_count_c = code_only_coords.count(".tolist(")
     if not check(
-        item_count_c == 1 and tolist_count_c == 0,
-        f"pad_coordinates code body: .item()={item_count_c}(期望 1), .tolist()={tolist_count_c}(期望 0)",
+        item_count_c == 0 and tolist_count_c == 0,
+        f"pad_coordinates code body: .item()={item_count_c}(期望 0), .tolist()={tolist_count_c}(期望 0) [L3 契约]",
     ):
         failures += 1
 

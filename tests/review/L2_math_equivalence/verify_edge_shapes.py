@@ -5,9 +5,11 @@
 
 覆盖:
 - get_nearest_bucket_tensor k.shape ∈ {[1], [8], [128], [1024]}
-- pad_to_bucket K ∈ {128, 256, 1024}, D ∈ {32, 64, 128}
+- pad_to_bucket K ∈ {128, 256, 1024}, D ∈ {32, 64, 128}（输出固定 max_bucket=2048）
 - 桶越界 k > 2048, k == 2048, k < 64
 - batch B ∈ {1, 4, 16}
+
+L3 重构后契约:pad_to_bucket / pad_coordinates 输出形状固定为 max_bucket=2048。
 """
 from __future__ import annotations
 
@@ -79,15 +81,16 @@ def main() -> int:
                     t, l, ln, m = stab.pad_to_bucket(
                         tokens, levels, lengths, max_len=torch.tensor(K)
                     )
-                    expected_K = stab.get_nearest_bucket(torch.tensor(K)).item()
+                    # L3 重构后:输出固定 max_bucket=2048,不论 K 大小
+                    expected_K = 2048
                     if not check(
                         t.shape == (B, expected_K, D),
-                        f"B={B}, K={K}, D={D}: t.shape={tuple(t.shape)} (期望 ({B},{expected_K},{D}))",
+                        f"B={B}, K={K}, D={D}: t.shape={tuple(t.shape)} (L3 期望 ({B},{expected_K},{D}))",
                     ):
                         failures += 1
                     if not check(
                         l.shape == (B, expected_K),
-                        f"B={B}, K={K}, D={D}: l.shape={tuple(l.shape)}",
+                        f"B={B}, K={K}, D={D}: l.shape={tuple(l.shape)} (L3 期望 ({B},{expected_K}))",
                     ):
                         failures += 1
                 except Exception as e:
@@ -100,40 +103,42 @@ def main() -> int:
         tokens = torch.randn(1, K, 16, generator=gen)
         levels = torch.ones(1, K, dtype=torch.long)
         lengths = torch.tensor([K])
-        # 4-tuple unpack;V2 默认 max(lengths.max(), K) = K,bucket=2048
+        # 4-tuple unpack;L3 重构后输出固定 max_bucket=2048
         t, l, _, _ = stab.pad_to_bucket(tokens, levels, lengths, max_len=torch.tensor(K))
         if not check(t.shape == (1, 2048, 16), f"K={K} -> t.shape={tuple(t.shape)}"):
             failures += 1
         if not check(l.shape == (1, 2048), f"K={K} -> l.shape={tuple(l.shape)}"):
             failures += 1
 
-    # pad_attention_mask 已删除 — mask 由 pad_to_bucket 返回(2D [B, bucket])
-    banner("pad_to_bucket 内置 mask — 边界 lengths 与 bucket")
+    # L3 重构后:pad_to_bucket 输出固定 max_bucket=2048, mask 长度固定 2048
+    banner("pad_to_bucket 内置 mask — 边界 lengths(K 任意)与 fixed max_bucket")
     for k in [1, 32, 64, 128, 256, 1024, 2048]:
         tokens = torch.randn(1, k, 4)
         levels = torch.zeros(1, k, dtype=torch.long)
         lengths = torch.tensor([k])
         _, _, _, mask = stab.pad_to_bucket(tokens, levels, lengths)
+        # L3 重构后:mask 长度固定为 max_bucket=2048
         if not check(
-            mask.shape == (1, max(k, 64)),  # bucket >= K via defensive
-            f"k={k} -> mask.shape={tuple(mask.shape)} (期望 (1,>=k))",
+            mask.shape == (1, 2048),
+            f"k={k} -> mask.shape={tuple(mask.shape)} (L3 期望 (1, 2048))",
         ):
             failures += 1
         if not check(mask.dtype == torch.bool, f"mask.dtype={mask.dtype}"):
             failures += 1
 
-    banner("pad_coordinates — padding 与截断(Tensor k_bucket)")
+    banner("pad_coordinates — padding 与截断(L3 fixed max_bucket)")
     coords = torch.tensor([[[1.0, 2.0]]])
     c, lv = stab.pad_coordinates(coords, torch.tensor([[1]]), k_bucket=torch.tensor(8))
-    if not check(c.shape == (1, 8, 2), f"padding: coords.shape={tuple(c.shape)}"):
+    # L3 重构后:输出固定 max_bucket=2048
+    if not check(c.shape == (1, 2048, 2), f"padding: coords.shape={tuple(c.shape)} (L3 期望 (1, 2048, 2))"):
         failures += 1
-    if not check(lv.shape == (1, 8), f"padding: levels.shape={tuple(lv.shape)}"):
+    if not check(lv.shape == (1, 2048), f"padding: levels.shape={tuple(lv.shape)} (L3 期望 (1, 2048))"):
         failures += 1
     coords2 = torch.randn(1, 100, 2)
     c2, lv2 = stab.pad_coordinates(
         coords2, torch.ones(1, 100, dtype=torch.long), k_bucket=torch.tensor(50)
     )
-    if not check(c2.shape == (1, 50, 2), f"truncation: coords.shape={tuple(c2.shape)}"):
+    if not check(c2.shape == (1, 2048, 2), f"K=100 < max_bucket: coords.shape={tuple(c2.shape)} (L3 期望 (1, 2048, 2))"):
         failures += 1
 
     print()
