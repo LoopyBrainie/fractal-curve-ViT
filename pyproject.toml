@@ -6,28 +6,36 @@ readme = "README.md"
 authors = [
     { name = "Brra1n0", email = "LamKokMan@outlook.com" }
 ]
-requires-python = ">=3.13"
-# Runtime dependencies are intentionally omitted during the refactor phase.
-# Target versions are recorded in README.md under "Planned runtime deps".
-# Add them via `uv add <pkg>` when a migrated module first requires them.
+requires-python = "~=3.13.0"
+dependencies = [
+    "torch==2.12.1",
+    "torchvision==0.27.1",
+]
+# Add the next package with `uv add` when a migrated module first imports it.
+# Planned versions are in README.md. Tests run with `uv run pytest`.
 
 [build-system]
-requires = ["uv_build>=0.12.1,<0.13.0"]
+requires = ["uv_build"]
 build-backend = "uv_build"
 
 [tool.ruff]
 line-length = 100
 target-version = "py313"
 
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP"]
 
-[tool.mypy]
-python_version = "3.13"
-ignore_missing_imports = true
+[tool.ty.rules]
+unresolved-import = "warn"
 
 [tool.pytest.ini_options]
 # 3D 审查测试套件配置 — 详见 tests/review/README.md
+# "." 让 `import tests` 在 uv run 下可用；"src" 让包导入不依赖手工 sys.path。
+pythonpath = [".", "src"]
 testpaths = ["tests"]
 markers = [
     # 三维审查 markers(按 L2/L3/L4 维度)
@@ -43,3 +51,12 @@ addopts = [
 filterwarnings = [
     "ignore::DeprecationWarning:torch._dynamo.*",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+torchvision = { index = "pytorch-cu130" }

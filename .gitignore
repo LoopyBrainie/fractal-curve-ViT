@@ -48,3 +48,9 @@ wandb/
 
 # Local-only Claude config
 .claude/
+
+# Local uv wheel cache (same filesystem as .venv so installs can hardlink)
+.uv-cache/
+
+# Local-only Codex config
+.codex/
