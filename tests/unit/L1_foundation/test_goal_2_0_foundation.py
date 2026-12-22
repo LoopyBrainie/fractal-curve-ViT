@@ -152,10 +152,10 @@ class TestShapeStabilizer:
     def test_default_buckets(self) -> None:
         """默认桶配置符合 INVARIANTS_AND_AUDIT §2.4。"""
         s = ShapeStabilizer()
-        expected = [64, 128, 256, 512, 1024, 2048]
+        expected = [128, 256, 512, 1024, 2048, 4096, 8192]
         assert s.buckets.tolist() == expected
-        assert s._num_buckets == 6
-        assert s._max_bucket == 2048
+        assert s._num_buckets == 7
+        assert s._max_bucket == 8192
 
     def test_non_ascending_buckets_rejected(self) -> None:
         """非升序桶序列必须抛 ValueError。"""
@@ -165,28 +165,28 @@ class TestShapeStabilizer:
     def test_get_nearest_bucket_scalar_tensor(self) -> None:
         """scalar Tensor 桶选择：min{b >= k}（torch.searchsorted 路径）。"""
         s = ShapeStabilizer()
-        # k = 1 → bucket = 64
+        # k = 1 → bucket = 128
         result = s.get_nearest_bucket(torch.tensor(1))
-        assert result.item() == 64
-        # k = 64 → bucket = 64（leftmost insertion point = 0）
-        result = s.get_nearest_bucket(torch.tensor(64))
-        assert result.item() == 64
+        assert result.item() == 128
+        # k = 128 → bucket = 128（leftmost insertion point = 0）
+        result = s.get_nearest_bucket(torch.tensor(128))
+        assert result.item() == 128
         # k = 100 → bucket = 128
         result = s.get_nearest_bucket(torch.tensor(100))
         assert result.item() == 128
-        # k = 2048 → bucket = 2048
-        result = s.get_nearest_bucket(torch.tensor(2048))
-        assert result.item() == 2048
+        # k = 8192 → bucket = 8192
+        result = s.get_nearest_bucket(torch.tensor(8192))
+        assert result.item() == 8192
         # 边界：超出 max_bucket 时回退
-        result = s.get_nearest_bucket(torch.tensor(5000))
-        assert result.item() == 2048
+        result = s.get_nearest_bucket(torch.tensor(9000))
+        assert result.item() == 8192
 
     def test_get_nearest_bucket_batch_tensor(self) -> None:
         """batch Tensor 桶选择：shape 广播对齐。"""
         s = ShapeStabilizer()
-        k = torch.tensor([1, 100, 250, 5000])
+        k = torch.tensor([1, 129, 257, 9000])
         result = s.get_nearest_bucket(k)
-        expected = torch.tensor([64, 128, 256, 2048])
+        expected = torch.tensor([128, 256, 512, 8192])
         assert torch.allclose(result, expected), (
             f"Bucket mismatch: got {result.tolist()}, expected {expected.tolist()}"
         )
@@ -194,11 +194,11 @@ class TestShapeStabilizer:
     def test_get_nearest_bucket_2d_tensor(self) -> None:
         """2D Tensor 桶选择：保持 input shape。"""
         s = ShapeStabilizer()
-        k = torch.tensor([[1, 100], [250, 5000]])  # [2, 2]
+        k = torch.tensor([[1, 129], [257, 9000]])  # [2, 2]
         result = s.get_nearest_bucket(k)
         assert result.shape == (2, 2)
         assert torch.allclose(
-            result, torch.tensor([[64, 128], [256, 2048]])
+            result, torch.tensor([[128, 256], [512, 8192]])
         )
 
     def test_pad_to_bucket_fast_path(self) -> None:
@@ -210,37 +210,37 @@ class TestShapeStabilizer:
         t_out, l_out, len_out, mask = s.pad_to_bucket(
             tokens, levels, lengths, max_len=torch.tensor(128)
         )
-        # L3 重构后:K < max_bucket 时仍 padding 到 max_bucket=2048
-        # lengths=128, max_bucket=2048, 后 1920 个是 padding 0
-        assert t_out.shape == (2, 2048, 64)
-        assert l_out.shape == (2, 2048)
+        # L3 重构后:K < max_bucket 时仍 padding 到 max_bucket=8192
+        # lengths=128, max_bucket=8192, 后 1920 个是 padding 0
+        assert t_out.shape == (2, 8192, 64)
+        assert l_out.shape == (2, 8192)
         assert torch.equal(len_out, lengths)
         # mask 始终生成:[B, max_bucket] bool
-        assert mask.shape == (2, 2048)
+        assert mask.shape == (2, 8192)
         assert mask.dtype == torch.bool
         # lengths=128,前 128 True,后 1920 False
         assert mask[:, :128].all()
         assert not mask[:, 128:].any()
 
     def test_pad_to_bucket_slow_path(self) -> None:
-        """slow path：K=100 → pad 到 max_bucket=2048，padding 1948 个 0，mask 正确生成。"""
+        """slow path：K=100 → pad 到 max_bucket=8192，padding 8092 个 0，mask 正确生成。"""
         s = ShapeStabilizer()
         B, K, D = 2, 100, 64
         tokens = torch.randn(B, K, D)
         levels = torch.ones(B, K, dtype=torch.long)
         lengths = torch.tensor([100, 100])
         t_out, l_out, len_out, mask = s.pad_to_bucket(tokens, levels, lengths)
-        # L3 重构后:输出形状固定为 max_bucket=2048
-        assert t_out.shape == (B, 2048, D)
-        assert l_out.shape == (B, 2048)
+        # L3 重构后:输出形状固定为 max_bucket=8192
+        assert t_out.shape == (B, 8192, D)
+        assert l_out.shape == (B, 8192)
         # 前 100 个保留原值
         assert torch.equal(t_out[:, :100, :], tokens)
         assert torch.equal(l_out[:, :100], levels)
         # 后 1948 个 padding (0 / -1)
-        assert torch.equal(t_out[:, 100:, :], torch.zeros(2, 1948, 64))
-        assert torch.equal(l_out[:, 100:], torch.full((2, 1948), -1, dtype=torch.long))
+        assert torch.equal(t_out[:, 100:, :], torch.zeros(2, 8092, 64))
+        assert torch.equal(l_out[:, 100:], torch.full((2, 8092), -1, dtype=torch.long))
         # mask: positions < lengths, shape (B, max_bucket)
-        assert mask.shape == (B, 2048)
+        assert mask.shape == (B, 8192)
         assert mask.dtype == torch.bool
         assert mask[:, :100].all()
         assert not mask[:, 100:].any()
@@ -248,29 +248,29 @@ class TestShapeStabilizer:
     def test_pad_to_bucket_truncation_up(self) -> None:
         """K > max_bucket 时回退到 max_bucket，触发截断路径（L3 重构后 fixed-shape）。"""
         s = ShapeStabilizer()
-        B, K, D = 1, 2200, 16
+        B, K, D = 1, 9000, 16
         tokens = torch.randn(B, K, D)
         levels = torch.ones(B, K, dtype=torch.long)
-        lengths = torch.tensor([2200])
-        # K=2200 > max_bucket=2048 → 截断到 max_bucket
+        lengths = torch.tensor([9000])
+        # K=9000 > max_bucket=8192 → 截断到 max_bucket
         t_out, l_out, _, mask = s.pad_to_bucket(
-            tokens, levels, lengths, max_len=torch.tensor(2200)
+            tokens, levels, lengths, max_len=torch.tensor(9000)
         )
-        assert t_out.shape == (B, 2048, D)
-        assert l_out.shape == (B, 2048)
-        # 截断路径：保留前 2048 个原值，无 padding 区域
-        assert torch.equal(t_out[0, :2048, :], tokens[0, :2048, :])
-        assert torch.equal(l_out[0, :2048], levels[0, :2048])
-        # mask: positions < lengths=2200,但 mask 长度固定为 max_bucket=2048
-        # 所有 mask 位置都 < 2048 < 2200,所以全部 True
-        assert mask.shape == (1, 2048)
+        assert t_out.shape == (B, 8192, D)
+        assert l_out.shape == (B, 8192)
+        # 截断路径：保留前 8192 个原值，无 padding 区域
+        assert torch.equal(t_out[0, :8192, :], tokens[0, :8192, :])
+        assert torch.equal(l_out[0, :8192], levels[0, :8192])
+        # mask: positions < lengths=9000,但 mask 长度固定为 max_bucket=8192
+        # 所有 mask 位置都小于 9000,所以全部 True
+        assert mask.shape == (1, 8192)
         assert mask.all()
 
     def test_pad_to_bucket_defensive_max_len(self) -> None:
         """max_len 不影响输出形状(L3 重构后 fixed-shape),仅用于 mask 推导辅助。
 
         场景:caller 误传 max_len=512,K=700。
-        新行为:输出形状固定为 max_bucket=2048(与 max_len 无关)。
+        新行为:输出形状固定为 max_bucket=8192(与 max_len 无关)。
         """
         s = ShapeStabilizer()
         B, K, D = 2, 700, 64
@@ -280,17 +280,17 @@ class TestShapeStabilizer:
         t_out, l_out, _, mask = s.pad_to_bucket(
             tokens, levels, lengths, max_len=torch.tensor(512)
         )
-        # L3 重构后:输出形状固定为 max_bucket=2048
-        assert t_out.shape == (B, 2048, D)
-        assert l_out.shape == (B, 2048)
+        # L3 重构后:输出形状固定为 max_bucket=8192
+        assert t_out.shape == (B, 8192, D)
+        assert l_out.shape == (B, 8192)
         # 前 700 个保留原值
         assert torch.equal(t_out[:, :700, :], tokens)
         assert torch.equal(l_out[:, :700], levels)
-        # 后 1348 个 padding (2048 - 700)
-        assert torch.equal(t_out[:, 700:, :], torch.zeros(2, 1348, 64))
-        assert torch.equal(l_out[:, 700:], torch.full((2, 1348), -1, dtype=torch.long))
-        # mask: positions < lengths, shape (B, 2048)
-        assert mask.shape == (B, 2048)
+        # 后 7492 个 padding (8192 - 700)
+        assert torch.equal(t_out[:, 700:, :], torch.zeros(2, 7492, 64))
+        assert torch.equal(l_out[:, 700:], torch.full((2, 7492), -1, dtype=torch.long))
+        # mask: positions < lengths, shape (B, 8192)
+        assert mask.shape == (B, 8192)
         assert mask[0, :700].all()
         assert not mask[0, 700:].any()
         assert mask[1, :650].all()
@@ -305,8 +305,8 @@ class TestShapeStabilizer:
         # lengths < max_bucket,触发 padding 路径
         lengths = torch.tensor([50])
         _, _, _, mask = s.pad_to_bucket(tokens, levels, lengths)
-        # L3 重构后:mask 长度固定为 max_bucket=2048, lengths=50, mask = positions < 50
-        assert mask.shape == (1, 2048)
+        # L3 重构后:mask 长度固定为 max_bucket=8192, lengths=50, mask = positions < 50
+        assert mask.shape == (1, 8192)
         assert mask[0, :50].all()
         assert not mask[0, 50:].any()
 
@@ -314,17 +314,17 @@ class TestShapeStabilizer:
         """L3 重构契约:不论 K 大小,输出 shape 固定为 (B, max_bucket, ...)。"""
         s = ShapeStabilizer()
         B, D = 3, 16
-        # 各种 K 值,所有输出都是 max_bucket=2048
-        for K in [50, 128, 700, 2048, 2200]:
+        # 各种 K 值,所有输出都是 max_bucket=8192
+        for K in [50, 128, 700, 8192, 9000]:
             t = torch.randn(B, K, D)
             lv = torch.ones(B, K, dtype=torch.long)
             ln = torch.tensor([K] * B)
             t_out, l_out, _, mask = s.pad_to_bucket(t, lv, ln)
-            assert t_out.shape == (B, 2048, D), (
-                f"K={K}: expected (B, 2048, D), got {tuple(t_out.shape)}"
+            assert t_out.shape == (B, 8192, D), (
+                f"K={K}: expected (B, 8192, D), got {tuple(t_out.shape)}"
             )
-            assert l_out.shape == (B, 2048)
-            assert mask.shape == (B, 2048)
+            assert l_out.shape == (B, 8192)
+            assert mask.shape == (B, 8192)
 
     def test_pad_coordinates_origin_padding(self) -> None:
         """坐标 padding 必须是 (0, 0)，深度 padding 必须是 -1（L3 重构后 fixed-shape）。"""
@@ -334,15 +334,15 @@ class TestShapeStabilizer:
         coords_out, levels_out = s.pad_coordinates(
             coords, levels, k_bucket=torch.tensor(5)
         )
-        # L3 重构后:输出形状固定为 max_bucket=2048
-        assert coords_out.shape == (1, 2048, 2)
-        assert levels_out.shape == (1, 2048)
+        # L3 重构后:输出形状固定为 max_bucket=8192
+        assert coords_out.shape == (1, 8192, 2)
+        assert levels_out.shape == (1, 8192)
         # 前 2 个保留
         assert torch.equal(coords_out[0, :2], torch.tensor([[1, 2], [3, 4]]))
         assert torch.equal(levels_out[0, :2], torch.tensor([1, 2]))
-        # 后 2046 个 padding (0 / -1)
-        assert torch.equal(coords_out[0, 2:], torch.zeros(2046, 2))
-        assert torch.equal(levels_out[0, 2:], torch.full((2046,), -1))
+        # 后 8190 个 padding (0 / -1)
+        assert torch.equal(coords_out[0, 2:], torch.zeros(8190, 2))
+        assert torch.equal(levels_out[0, 2:], torch.full((8190,), -1))
 
     def test_pad_coordinates_truncation(self) -> None:
         """K > max_bucket 时的截断路径（L3 重构后 fixed-shape）。"""
@@ -352,11 +352,11 @@ class TestShapeStabilizer:
         coords_out, levels_out = s.pad_coordinates(
             coords, levels, k_bucket=torch.tensor(50)
         )
-        # L3 重构后:输出形状固定为 max_bucket=2048
-        assert coords_out.shape == (1, 2048, 2)
-        assert levels_out.shape == (1, 2048)
-        # K=100 < max_bucket=2048 → padding,不是真截断
-        # 真截断由 K > 2048 触发(见 test_pad_to_bucket_truncation_up)
+        # L3 重构后:输出形状固定为 max_bucket=8192
+        assert coords_out.shape == (1, 8192, 2)
+        assert levels_out.shape == (1, 8192)
+        # K=100 < max_bucket=8192 → padding,不是真截断
+        # 真截断由 K > 8192 触发(见 test_pad_to_bucket_truncation_up)
         assert torch.equal(coords_out[0, :100], coords[0])
         assert torch.equal(levels_out[0, :100], levels[0])
 
@@ -373,9 +373,9 @@ class TestShapeStabilizer:
         # k_bucket 参数为向后兼容保留,不再决定 shape
         bucket = s.get_nearest_bucket(lengths.max())  # tensor(128)
         coords_out, levels_out = s.pad_coordinates(coords, levels, k_bucket=bucket)
-        # L3 重构后:输出形状固定为 max_bucket=2048
-        assert coords_out.shape == (2, 2048, 2)
-        assert levels_out.shape == (2, 2048)
+        # L3 重构后:输出形状固定为 max_bucket=8192
+        assert coords_out.shape == (2, 8192, 2)
+        assert levels_out.shape == (2, 8192)
 
     def test_numerical_invariant_1e_5(self) -> None:
         """K=300 → bucket=512; 误差 < 1e-5（FP32 容忍）。"""
@@ -511,8 +511,8 @@ class TestIntegration:
 
         model = _Model()
         diag = LazyDiagnostics(model)
-        assert diag["max_bucket"] == 2048
-        assert diag["num_buckets"] == 6
+        assert diag["max_bucket"] == 8192
+        assert diag["num_buckets"] == 7
 
 
 class TestCodeReviewFixes:
@@ -551,7 +551,7 @@ class TestCodeReviewFixes:
         # 修复后：直接从 Python tuple 取值，零 Tensor 操作
         # 间接验证：构造后 _max_bucket 数值正确（与旧实现一致）
         s = ShapeStabilizer()
-        assert s._max_bucket == 2048
-        assert s._num_buckets == 6
+        assert s._max_bucket == 8192
+        assert s._num_buckets == 7
         # 显式再算一次 Python tuple 最大值，验证语义一致
         assert s._max_bucket == s.high_freq_buckets[-1].item()

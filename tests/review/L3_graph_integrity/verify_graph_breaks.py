@@ -128,16 +128,16 @@ def main() -> int:
     if exp.break_reasons:
         print(f"    break_reasons: {[r.reason[:60] for r in exp.break_reasons]}")
 
-    # 验证:实际输出形状是 fixed max_bucket = 2048 (静态形状契约)
+    # 验证:实际输出形状是 fixed max_bucket = 8192 (静态形状契约，对齐 INVARIANTS §2.4)
     out = stab.pad_to_bucket(tokens, levels, lengths, max_len=torch.tensor(128))
     if not check(
-        out[0].shape == (2, 2048, 16),
-        f"pad_to_bucket 输出形状={tuple(out[0].shape)} (期望 (2, 2048, 16))",
+        out[0].shape == (2, stab._max_bucket, 16),
+        f"pad_to_bucket 输出形状={tuple(out[0].shape)} (期望 (2, {stab._max_bucket}, 16))",
     ):
         failures += 1
     if not check(
-        out[3].shape == (2, 2048),
-        f"attn_mask 形状={tuple(out[3].shape)} (期望 (2, 2048))",
+        out[3].shape == (2, stab._max_bucket),
+        f"attn_mask 形状={tuple(out[3].shape)} (期望 (2, {stab._max_bucket}))",
     ):
         failures += 1
 
@@ -157,8 +157,8 @@ def main() -> int:
         failures += 1
     c_out, lv_out = stab.pad_coordinates(coords, coords_levels, k_bucket=torch.tensor(8))
     if not check(
-        c_out.shape == (1, 2048, 2),
-        f"pad_coordinates coords 形状={tuple(c_out.shape)} (期望 (1, 2048, 2))",
+        c_out.shape == (1, stab._max_bucket, 2),
+        f"pad_coordinates coords 形状={tuple(c_out.shape)} (期望 (1, {stab._max_bucket}, 2))",
     ):
         failures += 1
 

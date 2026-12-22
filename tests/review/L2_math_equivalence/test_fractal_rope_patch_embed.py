@@ -190,9 +190,11 @@ def test_rotation_einsum_matches_double_loop(
             rot_l = rotations[:, :, level]
             for k in range(D_s // 2):
                 x_pair = x_sub[..., level, 2 * k : 2 * k + 2]
-                rot_k = rot_l[:, :, k].transpose(-2, -1)
+                # 文档旋转是 y = R x，R=[[cos,-sin],[sin,cos]]，存储为 [j,i]。
+                # 源实现这里转置成 R^T 是 bug；参照按文档施加 R。
+                rot_k = rot_l[:, :, k]
                 x_rot_ref[..., level, 2 * k : 2 * k + 2] = torch.einsum(
-                    "bnij,bhnj->bhni", rot_k, x_pair
+                    "bnji,bhni->bhnj", rot_k, x_pair
                 )
         out_ref = x_rot_ref.view(B, H, N, D)
 
@@ -213,13 +215,20 @@ def test_no_dynamo_disable_in_hot_path(
     """重构后 forward 路径不得包含 @torch._dynamo.disable 装饰器。"""
     import inspect
 
+    def _has_disable_decorator(src: str) -> bool:
+        # 只认真正的装饰器行，不认 docstring 里对该装饰器的说明文字。
+        return any(
+            line.strip().startswith("@torch._dynamo.disable")
+            for line in src.splitlines()
+        )
+
     forward_src = inspect.getsource(rope.forward)
-    assert "@torch._dynamo.disable" not in forward_src, (
+    assert not _has_disable_decorator(forward_src), (
         "forward() 中检测到 @torch._dynamo.disable 装饰器 — 违反重构契约"
     )
 
     embed_output_src = inspect.getsource(DirectionAwareSubspacedRoPE.embed_output.fget)
-    assert "@torch._dynamo.disable" not in embed_output_src, (
+    assert not _has_disable_decorator(embed_output_src), (
         "embed_output 中仍残留 @torch._dynamo.disable"
     )
 
@@ -303,7 +312,14 @@ def test_hilbert_topology_lut_no_lru_cache() -> None:
     import inspect
 
     src = inspect.getsource(HilbertTopologyLUT)
-    assert "lru_cache" not in src, "HilbertTopologyLUT 检测到 lru_cache 装饰器"
+    # docstring 里说明“零 LRU Cache”不算违规；只查真正的装饰器或调用。
+    has_decorator = any(
+        line.strip().startswith("@") and "lru_cache" in line
+        for line in src.splitlines()
+    )
+    assert not has_decorator and "lru_cache(" not in src, (
+        "HilbertTopologyLUT 检测到 lru_cache 装饰器或调用"
+    )
 
 
 # =============================================================================
@@ -313,8 +329,9 @@ def test_hilbert_topology_lut_no_lru_cache() -> None:
 
 def test_subspace_dim_must_be_even() -> None:
     """dim_per_subspace 必须为偶数，否则构造失败（C4 不变量）。"""
+    # dim 偶数但 dim//max_level 奇数，才能触发 C4 子空间检查而非 dim 偶数检查。
     with pytest.raises(ValueError, match="dim_per_subspace.*must be even"):
-        DirectionAwareSubspacedRoPE(dim=255, max_level=8)
+        DirectionAwareSubspacedRoPE(dim=8, max_level=8)
 
 
 def test_total_dim_must_be_even() -> None:
