@@ -84,11 +84,17 @@ class DirectionAwareSubspacedRoPE(nn.Module):
         self.macro_ratio = macro_ratio
         self.macro_base = macro_base
 
-        # 子空间维度 (C4: 必须为偶数)
-        self.dim_per_subspace = dim // max_level
-        if self.dim_per_subspace % 2 != 0:
+        # 子空间维度 (C4: 必须为正偶数且严格整除)
+        if max_level < 1:
+            raise ValueError(f"max_level must be positive, got {max_level}")
+        if dim % max_level != 0:
             raise ValueError(
-                f"dim_per_subspace ({self.dim_per_subspace}) must be even. "
+                f"dim ({dim}) must be divisible by max_level ({max_level})."
+            )
+        self.dim_per_subspace = dim // max_level
+        if self.dim_per_subspace < 2 or self.dim_per_subspace % 2 != 0:
+            raise ValueError(
+                f"dim_per_subspace ({self.dim_per_subspace}) must be even and positive. "
                 f"Consider using dim divisible by 2 * max_level."
             )
 
@@ -162,20 +168,14 @@ class DirectionAwareSubspacedRoPE(nn.Module):
         # 3. 标准象限 — 向量化查表（无 Python 循环）
         std_quads = self.lut.geom_map_table[dirs, paths]  # [B, N, L]
 
-        # 4. 构建块对角旋转矩阵 — 全向量化
-        rotations = self._build_rotations_vectorized(std_quads, depths)
-        # rotations: [B, N, L, K, 2, 2], K = D_s // 2
-        # BF16 兼容:FP32 rotations 与 BF16 x_pairs 在 einsum 中需 dtype 一致
-        # (torch.einsum 不会自动 promote 此类型)
-        rotations = rotations.to(x.dtype)
-
-        # 5. 旋转应用 — 单次 torch.einsum 批量化 (L, K) 两轴
-        # x_pairs: [B, H, N, L, K, 2]
-        x_pairs = x.view(B, H, N, L, D_s // 2, 2)
-        # x_out[b, h, n, l, k, j] = Σ_i rotations[b, n, l, k, j, i] · x_pairs[b, h, n, l, k, i]
-        # 即 x_out = R @ x(矩阵-向量乘积)
-        x_out = torch.einsum("bnlkji,bhnlki->bhnlkj", rotations, x_pairs)
-        x_rot = x_out.reshape(B, H, N, D)
+        # 4. 构建块对角旋转矩阵 — 全向量化，保持 FP32
+        # 文档 §2.2 要求旋转矩阵保持 FP32。低精度输入只在乘法后回到原 dtype。
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            rotations = self._build_rotations_vectorized(std_quads, depths)
+            # rotations: [B, N, L, K, 2, 2], K = D_s // 2
+            x_pairs = x.view(B, H, N, L, D_s // 2, 2).to(dtype=torch.float32)
+            x_out = torch.einsum("bnlkji,bhnlki->bhnlkj", rotations, x_pairs)
+        x_rot = x_out.reshape(B, H, N, D).to(dtype=x.dtype)
 
         return x_rot
 
@@ -247,14 +247,14 @@ class DirectionAwareSubspacedRoPE(nn.Module):
         device = std_quads.device
 
         # 基础角度（向量化查表）
-        base_theta = self.base_angles[std_quads]  # [B, N, L]
+        base_theta = self.base_angles.to(dtype=torch.float32)[std_quads]
 
         # 频率展宽（广播）
         theta = base_theta.unsqueeze(-1) * self.inv_freq.view(1, 1, 1, K)  # [B, N, L, K]
 
-        # 可学习 Δθ（按深度索引）
+        # 可学习 Δθ（按深度索引，显式转 FP32 防 BF16/FP16 参数下采样精度丢失）
         depths_clamped = depths.clamp(0, self.max_level)  # [B, N]
-        delta = self.delta_theta[depths_clamped]  # [B, N, K]
+        delta = self.delta_theta[depths_clamped].to(dtype=torch.float32)  # [B, N, K]
         theta = theta + delta.unsqueeze(2)  # [B, N, L, K]
 
         # 深度掩码：l > depth 时 theta 清零（等价 Identity）
@@ -354,24 +354,18 @@ class DirectionAwareSubspacedRoPE(nn.Module):
             ).to(theta.dtype)
             theta = theta * depth_mask
 
-            nonzero_mask = theta != 0
-            nonzero_theta = theta[nonzero_mask]
-            if nonzero_theta.numel() > 0:
-                self._diagnostic_cache["rotation/angle_mean"] = nonzero_theta.mean()
-                self._diagnostic_cache["rotation/angle_std"] = nonzero_theta.std()
-                self._diagnostic_cache["rotation/zero_angle_count"] = (
-                    1.0 - nonzero_theta.numel() / theta.numel()
-                )
-            else:
-                self._diagnostic_cache["rotation/angle_mean"] = torch.tensor(
-                    0.0, device=theta.device
-                )
-                self._diagnostic_cache["rotation/angle_std"] = torch.tensor(
-                    0.0, device=theta.device
-                )
-                self._diagnostic_cache["rotation/zero_angle_count"] = torch.tensor(
-                    1.0, device=theta.device
-                )
+            nz = (theta != 0).to(dtype=theta.dtype)
+            count = nz.sum()
+            safe_count = count.clamp(min=1.0)
+            angle_mean = (theta * nz).sum() / safe_count
+            angle_var = (((theta - angle_mean) * nz) ** 2).sum() / (count - 1.0).clamp(min=1.0)
+            has_nz = count > 0
+            zeros = torch.zeros((), dtype=theta.dtype, device=theta.device)
+            self._diagnostic_cache["rotation/angle_mean"] = torch.where(has_nz, angle_mean, zeros)
+            self._diagnostic_cache["rotation/angle_std"] = torch.where(
+                count > 1.0, angle_var.sqrt(), zeros
+            )
+            self._diagnostic_cache["rotation/zero_angle_count"] = 1.0 - count / theta.numel()
 
             # ===== D. 模长守恒验证 — 向量化 =====
             input_norm = torch.norm(x, dim=-1).mean()
@@ -432,4 +426,75 @@ class DirectionAwareSubspacedRoPE(nn.Module):
         return x
 
 
-__all__ = ["DirectionAwareSubspacedRoPE"]
+__all__ = ["Cartesian2DRoPE", "DirectionAwareSubspacedRoPE"]
+
+class Cartesian2DRoPE(nn.Module):
+    """物理坐标上的 2D 旋转位置编码。
+
+    相位按架构公式计算，而不是把 ``cos(θ)`` 再乘频率::
+
+        θ = atan2(y, x)
+        φ_i = θ · θ_base^{-2i/D}
+        [x', y'] = [[cos φ, -sin φ], [sin φ, cos φ]] [x, y]
+
+    ``D`` 是本模块注册的维度。调用方切片后的宽度必须与它一致，
+    否则频率基和向量不再描述同一次旋转。
+    """
+
+    def __init__(self, dim: int, theta: float = 10000.0) -> None:
+        super().__init__()
+        if dim % 2 != 0:
+            raise ValueError(f"dim must be even, got {dim}")
+        self.dim = dim
+        self.theta = theta
+        index = torch.arange(dim // 2, dtype=torch.float32)
+        self.register_buffer("freqs", theta ** (-2.0 * index / dim), persistent=False)
+
+    def forward(self, coords: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if coords.shape[-1] != 2:
+            raise ValueError(f"coords must end with 2, got {tuple(coords.shape)}")
+        angles = torch.atan2(coords[..., 1], coords[..., 0])
+        return torch.cos(angles), torch.sin(angles)
+
+    def apply_rotation(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        cos_theta: torch.Tensor,
+        sin_theta: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if query.shape != key.shape:
+            raise ValueError(
+                f"query and key must share a shape, got {tuple(query.shape)} and {tuple(key.shape)}"
+            )
+        if query.ndim != 4 or query.shape[-1] != self.dim:
+            raise ValueError(
+                f"query must be [B, H, N, {self.dim}], got {tuple(query.shape)}"
+            )
+        with torch.amp.autocast(device_type=query.device.type, enabled=False):
+            theta = torch.atan2(sin_theta.to(dtype=torch.float32), cos_theta.to(dtype=torch.float32))
+            freqs = self.freqs.to(device=query.device, dtype=torch.float32)
+            phi = theta.unsqueeze(-1) * freqs
+            cos_phi = torch.cos(phi)
+            sin_phi = torch.sin(phi)
+            q_rot = _rotate_pairs(query.to(dtype=torch.float32), cos_phi, sin_phi)
+            k_rot = _rotate_pairs(key.to(dtype=torch.float32), cos_phi, sin_phi)
+        return q_rot.to(dtype=query.dtype), k_rot.to(dtype=key.dtype)
+
+
+def _rotate_pairs(
+    values: torch.Tensor,
+    cos_phi: torch.Tensor,
+    sin_phi: torch.Tensor,
+) -> torch.Tensor:
+    pairs = values.reshape(*values.shape[:-1], values.shape[-1] // 2, 2)
+    cos = cos_phi.unsqueeze(1).unsqueeze(-1)
+    sin = sin_phi.unsqueeze(1).unsqueeze(-1)
+    rotated = torch.stack(
+        (
+            cos[..., 0] * pairs[..., 0] - sin[..., 0] * pairs[..., 1],
+            sin[..., 0] * pairs[..., 0] + cos[..., 0] * pairs[..., 1],
+        ),
+        dim=-1,
+    )
+    return rotated.reshape_as(values)
