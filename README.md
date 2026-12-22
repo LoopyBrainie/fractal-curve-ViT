@@ -1,9 +1,35 @@
-# fractal-curve-ViT v2
+# fractal-curve-ViT Blueprint
 
-Reconstruction target. Fresh scaffold — refactor in progress.
+## System Overview
+Reconstructed FractalCurveViT (V2/V3) PyTorch 2.12 codebase with strict mathematical invariance verification, one-way layered architecture (`core` → `models` / `utils`), and GPU-friendly execution (SDPA attention, FP32 rotations and logits, static LUT buffers, zero hot-path host syncs, zero `torch.compile` graph breaks).
 
-## Archive bridge
+Runtime dependencies in `pyproject.toml` are Python `~=3.13.0`, `torch==2.12.1`, and `torchvision==0.27.1` (from the `pytorch-cu130` index), with `pytest>=9.2.0` under the `dev` dependency group.
 
+## Subdirectories & System Boundaries
+- `src`: [./src/README.md](./src/README.md) - Source root containing the `fractal_curve_vit` package (`./src/fractal_curve_vit/README.md`), partitioned into:
+  - `./src/fractal_curve_vit/core/README.md` - L1 Foundation (numerical constants, static Hilbert LUT, Hilbert curve bijections, `LevelsInfo`, `R12AuxLoss`, `SafeSoftplus`).
+  - `./src/fractal_curve_vit/models/README.md` - L2/L3/L4 model layers (`FractalCurveViT`, dual RoPE, manifold-native SDPA attention, H1SS and ablation-only H-Entmax splitters, `HilbertNativePatchEmbed`, `HilbertPatternEncoder`, `SwiGLUFFN`, `FractalTransformerBlock`, `AlphaModulator`).
+  - `./src/fractal_curve_vit/utils/README.md` - Diagnostics, numerical guards, and dynamic-shape bucketing (`CLSAttentionTracker`, `GradientFlowMonitor`, `LazyDiagnostics`, `NaNGuard`, `ShapeStabilizer`).
+
+## Global Invariants
+- **Strict Layered DAG**: `core/` imports only `core/`; `models/` imports only `core/` and `models/`; `utils/` imports only `core/` and `utils/` (enforced by AST gate tests).
+- **Single-Source Constants**: `EPS = 1e-6`, `TEMPERATURE_MIN = 0.3`, `LOGIT_CLAMP_BOUND = 10.0`, `GRAD_CLAMP_BOUND = 20.0`, `SCALE_CLAMP_BOUND = 15.0`, and `HMFT_K_HARD_GLOBAL_POOL = 8` are defined in `core/constants.py`.
+- **No Discarded Modules**: `ConditionalLayerNorm`, `AdaptiveLayerNorm`, `ScaleAwareNorm`, `dual_path`, `DualPath`, and `TrainingStatsV2` are absent from `src/fractal_curve_vit/`.
+- **Dynamo & Sync Discipline**: Zero `@torch._dynamo.disable` decorators and zero `lru_cache` usage in `src/`; hot-path modules avoid `.item()`/`.tolist()`, restricting host synchronization to explicit diagnostic/host boundaries (`embed_output`, `split_results_from_mask`, `extra_repr`, and `NaNGuard.is_healthy`).
+- **Numerical Precision**: Both `DirectionAwareSubspacedRoPE` and `Cartesian2DRoPE` compute rotations in `float32` under `torch.amp.autocast(..., enabled=False)` and cast back to input dtype; `FractalCurveViT.forward` clamps and scales `logits` in `torch.float32`; `GradScaler` defaults to `(2048.0, 500, 0.5)`.
+
+## Global Side Effects
+- `fractal_curve_vit.training.configure_cuda()` modifies global PyTorch CUDA/cuDNN backend flags (`allow_tf32`, `cudnn.benchmark`) when CUDA is available.
+- `core/numerical_stability.py` maintains a module-level mutable `_nan_fix_counter` dict; `core/constants.py` allocates module-level `NEXT_DIR_TABLE` and `GEOM_MAP_TABLE` tensors at import time.
+- `HilbertNativePatchEmbed`, `FractalCurveViT`, and `GradientFlowMonitor` register backward `nan_to_num` tensor hooks on trainable parameters; `DirectionAwareSubspacedRoPE` registers a forward hook for optional GPU diagnostic caching.
+- `CLSAttentionTracker`, `GradientFlowMonitor`, and `_EntmaxGradFirewall` mutate registered buffers in-place during recording/backward.
+
+## System Verification
+- Run: `uv run pytest` (or `.venv/bin/pytest` if `uv` is not on `PATH`)
+- Graph integrity review: `.venv/bin/python tests/review/L3_graph_integrity/verify_graph_breaks.py`
+- Shape stabilizer sync review: `.venv/bin/python tests/review/L2_math_equivalence/verify_shape_stabilizer_sync.py`
+
+## Archive Bridge
 Old code is preserved at tag `pre-reconstruction-baseline-v1` on
 `github.com/LoopyBrainie/fractal-curve-tokenizer`.
 
@@ -20,25 +46,7 @@ To mount the archive as a read-only worktree (dual-window development):
 git worktree add /tmp/legacy-fct archive/pre-reconstruction-baseline-v1
 ```
 
-## Planned runtime deps (NOT installed)
-
-| Package | Version | Source |
-|---------|---------|--------|
-| Python | ≥3.13 | `.python-version` |
-| torch | 2.12.1 | `pytorch-cu130` index |
-| torchvision | 0.27.1 | `pytorch-cu130` index |
-| transformers | ≥5.14.0 | PyPI |
-
-## Philosophy
-
-Refactor first, manage deps later. `pyproject.toml` currently lists no runtime
-dependencies; add them when a migrated module first requires them.
-
-Dev tooling (ruff, mypy) is configured but **not installed**. Install via
-`uv add --dev ruff mypy` when needed.
-
-## Reconstruction protocol
-
-See the old repo's `CLAUDE.md` § "Reconstruction Workflow" for the binding
-five-phase protocol (archive / new codebase / selective migration / dual-window
-development / pitfalls).
+## Reconstruction Notes & Audit Docs
+- See the old repo's `CLAUDE.md` § "Reconstruction Workflow" for the binding five-phase protocol (archive / new codebase / selective migration / dual-window development / pitfalls).
+- Audit and provenance docs in this repository: `docs/ACCEPTANCE_AUDIT.md`, `docs/MIGRATION_AUDIT.md`, `docs/AXIOM_REFERENCE.md`, and `docs/SOURCE_PROVENANCE.md`.
+- Note: `pyproject.toml` pins `torch==2.12.1` and `torchvision==0.27.1`; `ruff` / `mypy` remain optional dev tools not installed by default.
