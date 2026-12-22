@@ -1,5 +1,12 @@
 """core.levels_info — 最小化 LevelsInfo(V3 PatchEmbed forward 依赖).
 
+命名规范（彻底敲定）
+--------------------
+- ``max_level``：图像分形深度，即四叉树最大细分层级 / 路径长度 L。配置与模型属性一律用此名。
+- ``depths``：per-token 分形深度，每个 token 实际所在深度（``[-1, max_level]``，-1 为 padding）。
+- ``depth``：transformer 网络层数（block 数），与分形深度是不同概念，保留 depth 之名。
+分形深度的规范属性是 ``max_level``；上限不以 depth 命名（depth 专指网络层数）。
+
 V3 PatchEmbed.forward 在末尾对 tokens_fractal 应用 RoPE,需要把
 `levels_info` 张量 `[B, max_tokens+1, max_level+1]` 包装为 LevelsInfo
 对象,RoPE 内部访问 `.paths` 与 `.depths`。
@@ -28,6 +35,68 @@ from dataclasses import dataclass
 
 import torch
 
+def hilbert_index(
+    paths: torch.Tensor,
+    depths: torch.Tensor,
+    normalize: bool = False,
+) -> torch.Tensor:
+    """深度 d 的 base-4 前缀整数，可选深度根归一化。
+
+    文档把求和写成 ``k = 0..d``。那会多读一个不存在的象限，并使
+    ``H / 4^d`` 越出 ``[0, 1)``。这里按值域把深度 d 解释为前 d 个象限::
+
+        H = Σ_{k=0}^{d-1} q_k · 4^{d-1-k}
+        H_norm = (H / 4^{min(d, 12)})^{1/min(d, 12)}
+
+    深度 ``<= 0`` 是 padding，索引为 0。这不是 Butz 曲线距离。
+    """
+    encoded = paths.to(dtype=torch.long)
+    depth = depths.to(dtype=torch.long)
+    if encoded.shape[-1] == 0:
+        raw = torch.zeros_like(depth)
+    else:
+        running = torch.zeros(encoded.shape[:-1], dtype=torch.long, device=encoded.device)
+        prefixes = []
+        for quadrant in encoded.unbind(dim=-1):
+            running = (running << 2) + quadrant
+            prefixes.append(running)
+        prefix = torch.stack(prefixes, dim=-1)
+        index = (depth - 1).clamp(min=0, max=encoded.shape[-1] - 1)
+        raw = prefix.gather(dim=-1, index=index.unsqueeze(-1)).squeeze(-1)
+        raw = torch.where(depth > 0, raw, torch.zeros_like(raw))
+    if normalize:
+        return normalize_hilbert_index(raw, depth)
+    return raw
+
+
+def normalize_hilbert_index(hilbert_dist: torch.Tensor, depth: torch.Tensor) -> torch.Tensor:
+    """``(H / 4^d)^{1/d}``。指数深度钳到 ``[1, 12]``，``4^d = exp2(2d)`` 再钳到 ``1e9``。"""
+    depth_safe = depth.to(dtype=torch.float32).clamp(min=1, max=12)
+    four_pow = torch.exp2(depth_safe * 2.0).clamp(max=1e9)
+    normalized = (hilbert_dist.to(dtype=torch.float32) / four_pow) ** (1.0 / depth_safe)
+    return torch.where(depth.to(dtype=torch.float32) > 0, normalized, torch.zeros_like(normalized))
+
+
+
+
+def recover_levels_data(data: torch.Tensor, max_level: int) -> torch.Tensor:
+    """把 compile 展开的维度恢复成 ``[B, N, L+1]``。
+
+    文档 §5.10 只定义了两种恢复：
+    ``[B, N*(L+1)]`` 能整除时重排，``[B, 1, 1, L+1]`` 去掉两个单位维。
+    """
+    expected_cols = max_level + 1
+    if data.ndim == 3:
+        return data
+    if data.ndim == 2:
+        if data.shape[1] % expected_cols == 0:
+            tokens = data.shape[1] // expected_cols
+            return data.view(data.shape[0], tokens, expected_cols)
+        raise ValueError(f"levels_info 实际 2 维 {tuple(data.shape)}，无法恢复。")
+    if data.ndim == 4 and data.shape[1] == 1 and data.shape[2] == 1:
+        return data.squeeze(2).squeeze(1).unsqueeze(1)
+    raise ValueError(f"levels_info 实际 {data.ndim} 维 {tuple(data.shape)}，无法恢复。")
+
 
 @dataclass
 class LevelsInfo:
@@ -35,6 +104,9 @@ class LevelsInfo:
 
     data: torch.Tensor  # [B, max_tokens+1, max_level+1]
     max_level: int
+
+    def __post_init__(self) -> None:
+        self.data = recover_levels_data(self.data, self.max_level)
 
     @property
     def paths(self) -> torch.Tensor:
@@ -47,4 +119,10 @@ class LevelsInfo:
         return self.data[..., self.max_level]
 
 
-__all__ = ["LevelsInfo"]
+
+    def get_hilbert_indices(self, normalize: bool = False) -> torch.Tensor:
+        """用桥接布局的 ``.paths`` / ``.depths`` 计算文档中的 Hilbert 索引。"""
+        return hilbert_index(self.paths, self.depths, normalize=normalize)
+
+
+__all__ = ["LevelsInfo", "hilbert_index", "normalize_hilbert_index", "recover_levels_data"]

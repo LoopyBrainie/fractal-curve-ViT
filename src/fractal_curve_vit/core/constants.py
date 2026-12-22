@@ -165,6 +165,22 @@ HMFT_K_SOFT_BUDGET: int = 8
 #: HMFT 最低输入分辨率（满足 K=8 硬约束 + Hilbert 2 的幂约束）
 HMFT_MIN_IMAGE_SIZE: int = 32
 
+#: 文档 §7.1 核对过的参数量质检目标。不是模型结构公式。
+MAMBA_LITE_PARAMS_TARGET: int = 44_000_000
+
+#: 文档 §1.8.4 的具名常量。只有数值，没有计算规则。
+POLAR_VORONOI_SIGMA_FINAL: float = 0.7
+POLAR_VORONOI_EPOCH_SOFT_START: int = 5
+POLAR_VORONOI_EPOCH_FULL: int = 16
+POLAR_VORONOI_WBA64_BOUNDARY: float = 2.55
+EAHBP_BLOCK_SIZE: int = 16
+R12_LAMBDA_TREE: float = 0.10
+R12_LAMBDA_SKEW: float = 0.10
+
+#: A4 树一致性软约束的开关与熵权重。损失公式不在指导文档中，这里只保留常量。
+LEARNABLE_QUOTA_ENABLED: bool = True
+QUOTA_ENTROPY_WEIGHT: float = 0.1
+
 
 # =============================================================================
 # 静态 Hilbert 曲线查找表（LUT）
@@ -182,7 +198,7 @@ HMFT_MIN_IMAGE_SIZE: int = 32
 NEXT_DIR_TABLE: torch.Tensor = torch.tensor(
     [
         [1, 0, 3, 2],  # Parent Up (0):    q0→Right, q1→Up,    q2→Left,  q3→Down
-        [0, 1, 2, 3],  # Parent Right (1): q0→Down,  q1→Right, q2→Up,    q3→Left
+        [0, 1, 2, 3],  # Parent Right (1): q0→Up,    q1→Right, q2→Down,  q3→Left
         [3, 2, 1, 0],  # Parent Down (2):  q0→Left,  q1→Down,  q2→Right, q3→Up
         [2, 3, 0, 1],  # Parent Left (3):  q0→Up,    q1→Left,  q2→Down,  q3→Right
     ],
@@ -245,21 +261,21 @@ class HilbertTopologyLUT(nn.Module):
 # =============================================================================
 
 
-def quadtree_node_count(max_depth: int) -> int:
+def quadtree_node_count(max_level: int) -> int:
     """完全四叉树节点总数（Single Source of Truth）。
 
     数学形式化
     ----------
-        N = Σ_{d=0}^{max_depth} 4^d
-          = (4^{max_depth+1} - 1) / 3
+        N = Σ_{d=0}^{max_level} 4^d
+          = (4^{max_level+1} - 1) / 3
 
-    推导：几何级数前 max_depth + 1 项求和
+    推导：几何级数前 max_level + 1 项求和
         S = a_0 · (r^n - 1) / (r - 1)
-          = 1 · (4^{max_depth+1} - 1) / (4 - 1)
-          = (4^{max_depth+1} - 1) / 3
+          = 1 · (4^{max_level+1} - 1) / (4 - 1)
+          = (4^{max_level+1} - 1) / 3
 
     Args:
-        max_depth: 四叉树最大深度 d ∈ {0, 1, 2, ...}
+        max_level: 四叉树最大深度 d ∈ {0, 1, 2, ...}
 
     Returns:
         节点总数 N（int，整除）
@@ -272,14 +288,36 @@ def quadtree_node_count(max_depth: int) -> int:
         >>> quadtree_node_count(8)
         87381  # (4^9 - 1) // 3
     """
-    return (4 ** (max_depth + 1) - 1) // 3
+    return (4 ** (max_level + 1) - 1) // 3
+
+
+def compute_max_level(
+    image_size: int | Tuple[int, int],
+    min_patch_size: int,
+    max_level_limit: int = 8,
+) -> int:
+    """可计算的最大图像分形深度（命名规范：max_level）。
+
+    最终公式（源 depth_utils 实现为准；docs/02 的 floor 是陈旧错误）::
+
+        L = min(max_level_limit, max(0, ceil(log2(min(H, W) / min_patch_size))))
+
+    非方形取短边；min_dim < min_patch 时为 0；min_patch_size 必须为正。
+    """
+    if min_patch_size <= 0:
+        raise ValueError(f"min_patch_size must be positive, got {min_patch_size}")
+    side = min(image_size) if isinstance(image_size, tuple) else image_size
+    if side < min_patch_size:
+        return 0
+    depth = int(math.ceil(math.log2(side / min_patch_size)))
+    return min(max_level_limit, max(0, depth))
 
 
 def compute_k_bounds(
     max_level: int,
     token_coverage_min: float,
     token_coverage_max: Optional[float] = None,
-    image_size: Optional[int] = None,
+    image_size: Optional[int | Tuple[int, int]] = None,
     target_ratio: float = 0.5,
 ) -> Tuple[int, int]:
     """从覆盖率参数计算 K_min 和 K_max。
@@ -287,7 +325,7 @@ def compute_k_bounds(
     数学形式化
     ----------
         N = quadtree_node_count(max_level)
-        scale = sqrt(min(H, W) / 224)  # 分辨率自适应
+        scale = sqrt(min(H, W) / 224)  # 矩形输入取短边
         K_min = max(K_MIN_HARD_LIMIT, ceil(N × coverage_min))
         K_max = min(K_MAX_HARD_LIMIT, ceil(N × coverage_max × scale))
 
@@ -312,7 +350,8 @@ def compute_k_bounds(
     N = quadtree_node_count(max_level)
 
     if image_size is not None:
-        scale = math.sqrt(image_size / K_ADAPTIVE_REFERENCE_SIZE)
+        side = min(image_size) if isinstance(image_size, tuple) else image_size
+        scale = math.sqrt(side / K_ADAPTIVE_REFERENCE_SIZE)
     else:
         scale = 1.0
 
@@ -346,6 +385,28 @@ def clamp_temperature(
         钳制后的安全温度值
     """
     return max(temperature, min_val)
+
+
+def splitter_temperature(
+    progress: float | torch.Tensor,
+    start: float = SPLITTER_TEMP_START,
+    end: float = SPLITTER_TEMP_END,
+) -> torch.Tensor:
+    """线性退火 ``T = start + (end - start) * t``，再钳到温度下界。"""
+    step = torch.as_tensor(progress, dtype=torch.float32).clamp(0.0, 1.0)
+    scheduled = start + (end - start) * step
+    return scheduled.clamp(min=TEMPERATURE_MIN)
+
+
+def dynamic_grad_clip_norm(
+    current_lr: float | torch.Tensor,
+    base_lr: float | torch.Tensor = GRAD_CLIP_BASE_LR,
+) -> torch.Tensor:
+    """``clip_norm = BASE_NORM * (current_lr / base_lr)``，再钳到 ``[0.5, 2]``。"""
+    learning_rate = torch.as_tensor(current_lr, dtype=torch.float32)
+    base = torch.as_tensor(base_lr, dtype=learning_rate.dtype, device=learning_rate.device)
+    scaled = GRAD_CLIP_BASE_NORM * (learning_rate / base)
+    return scaled.clamp(GRAD_CLIP_MIN_NORM, GRAD_CLIP_MAX_NORM)
 
 
 # =============================================================================
@@ -390,12 +451,25 @@ __all__ = [
     "HMFT_K_HARD_GLOBAL_POOL",
     "HMFT_K_SOFT_BUDGET",
     "HMFT_MIN_IMAGE_SIZE",
+    "MAMBA_LITE_PARAMS_TARGET",
+    "POLAR_VORONOI_SIGMA_FINAL",
+    "POLAR_VORONOI_EPOCH_SOFT_START",
+    "POLAR_VORONOI_EPOCH_FULL",
+    "POLAR_VORONOI_WBA64_BOUNDARY",
+    "EAHBP_BLOCK_SIZE",
+    "R12_LAMBDA_TREE",
+    "R12_LAMBDA_SKEW",
+    "LEARNABLE_QUOTA_ENABLED",
+    "QUOTA_ENTROPY_WEIGHT",
     # LUT
     "GEOM_MAP_TABLE",
     "NEXT_DIR_TABLE",
     "HilbertTopologyLUT",
     # 函数
     "quadtree_node_count",
+    "compute_max_level",
     "compute_k_bounds",
     "clamp_temperature",
+    "dynamic_grad_clip_norm",
+    "splitter_temperature",
 ]
