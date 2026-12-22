@@ -10,13 +10,13 @@ FractalCurveViT Utilities Layer — Dynamic Shape Stabilizer (PyTorch 2.12 Nativ
 定义
 ----
     B = B_low ∪ B_high
-      = {64, 128, 256, 512} ∪ {1024, 2048}
-      = {64, 128, 256, 512, 1024, 2048}  (6 个桶)
+      = {128, 256, 512} ∪ {1024, 2048, 4096, 8192}
+      = {128, 256, 512, 1024, 2048, 4096, 8192}  (7 个桶)
 
     K ∈ [K_MIN_HARD_LIMIT, K_MAX_HARD_LIMIT] → K_bucket ∈ B
-    max_bucket = max(B) = 2048
+    max_bucket = max(B) = 8192
 
-    压缩效果: |S|: 8185 → 6 (从 O(N) 降至 O(1))
+    压缩效果: |S|: 8185 → 7 (从 O(N) 降至 O(1))
 
 重构核心契约（Goal 2.0 收尾 + L3 Graph Break 归零）
 ---------------------------------------------------
@@ -73,15 +73,15 @@ class ShapeStabilizer(nn.Module):
         >>> stabilizer = ShapeStabilizer()
         >>> stabilizer.get_nearest_bucket(100)
         128
-        >>> stabilizer.get_nearest_bucket(2048)
-        2048
-        >>> stabilizer.get_nearest_bucket(5000)
-        2048
+        >>> stabilizer.get_nearest_bucket(4096)
+        4096
+        >>> stabilizer.get_nearest_bucket(9000)
+        8192
     """
 
     # 缺省桶配置 — 与 INVARIANTS_AND_AUDIT §2.4 保持一致
-    DEFAULT_LOW_FREQ_BUCKETS: Tuple[int, ...] = (64, 128, 256, 512)
-    DEFAULT_HIGH_FREQ_BUCKETS: Tuple[int, ...] = (1024, 2048)
+    DEFAULT_LOW_FREQ_BUCKETS: Tuple[int, ...] = (128, 256, 512)
+    DEFAULT_HIGH_FREQ_BUCKETS: Tuple[int, ...] = (1024, 2048, 4096, 8192)
 
     def __init__(
         self,
@@ -277,8 +277,8 @@ class ShapeStabilizer(nn.Module):
             levels_padded = levels[:, :pad_to]
         else:
             pad_len = pad_to - K  # Python int,编译期已知
-            # 坐标 padding 使用原点 (0, 0)
-            coord_padding = torch.zeros((B, pad_len, C), device=device)
+            # 坐标 padding 使用原点 (0, 0)，保持输入 dtype
+            coord_padding = torch.zeros((B, pad_len, C), device=device, dtype=coordinates.dtype)
             coords_padded = torch.cat([coordinates, coord_padding], dim=1)
             # 深度 padding 使用 -1
             depth_padding = torch.full(

@@ -101,7 +101,7 @@ class LazyDiagnostics:
         3. 模型 _fill_lazy_diagnostics 计算诊断字段，写入 self._filled
         4. 后续访问直接读取 _filled，不重复计算
         """
-        if not self._filled:
+        if self._filled is False:
             self._model._fill_lazy_diagnostics(self)
 
     # ==================================================================
