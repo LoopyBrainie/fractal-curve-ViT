@@ -82,16 +82,25 @@ def _make_split_results(batch_size: int, num_tokens_per_sample: int, depth: int 
 # =============================================================================
 
 
+def _make_embed():
+    from fractal_curve_vit.core.contract import FractalViTConfig, derive_static_spec
+    from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
+
+    cfg = FractalViTConfig(
+        channels=3, dim=64, heads=1, dim_head=64, num_classes=2,
+        base_patch_size=4, conv_layers=2, use_batch_norm=False,
+        use_dynamic_weight=False, rope_mode="none",
+    )
+    return HilbertNativePatchEmbed(cfg, derive_static_spec(cfg))
+
+
 def test_patch_embed_cls_slot_reserved(torch_available: bool, fixed_seed: None) -> None:
     """V3 PatchEmbed 输出 tokens 形状 [B, max_tokens+1, dim],槽位 0 预留给 CLS。"""
     import torch
     from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
 
     torch.manual_seed(42)
-    embed = HilbertNativePatchEmbed(
-        channels=3, dim=64, base_patch_size=4, max_level=8,
-        conv_layers=2, use_batch_norm=False, use_dynamic_weight=False,
-    )
+    embed = _make_embed()
     embed.eval()
 
     B = 2
@@ -119,10 +128,7 @@ def test_patch_embed_channels_last_enabled(torch_available: bool, fixed_seed: No
     from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
 
     torch.manual_seed(42)
-    embed = HilbertNativePatchEmbed(
-        channels=3, dim=64, base_patch_size=4, max_level=8,
-        conv_layers=2, use_batch_norm=False, use_dynamic_weight=False,
-    )
+    embed = _make_embed()
     embed.eval()
 
     images = torch.randn(1, 3, 32, 32)
@@ -148,10 +154,7 @@ def test_patch_embed_v3_forward_deterministic(torch_available: bool, fixed_seed:
     from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
 
     torch.manual_seed(42)
-    embed = HilbertNativePatchEmbed(
-        channels=3, dim=64, base_patch_size=4, max_level=8,
-        conv_layers=2, use_batch_norm=False, use_dynamic_weight=False,
-    )
+    embed = _make_embed()
     embed.eval()
 
     images = torch.randn(2, 3, 32, 32)
@@ -176,10 +179,7 @@ def test_patch_embed_cls_slice_equivalent_to_cat(torch_available: bool, fixed_se
     from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
 
     torch.manual_seed(42)
-    embed = HilbertNativePatchEmbed(
-        channels=3, dim=64, base_patch_size=4, max_level=8,
-        conv_layers=2, use_batch_norm=False, use_dynamic_weight=False,
-    )
+    embed = _make_embed()
     embed.eval()
 
     images = torch.randn(1, 3, 32, 32)
@@ -210,10 +210,7 @@ def test_patch_embed_edge_num_tokens(torch_available: bool, fixed_seed: None, nu
     from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
 
     torch.manual_seed(42)
-    embed = HilbertNativePatchEmbed(
-        channels=3, dim=64, base_patch_size=4, max_level=8,
-        conv_layers=2, use_batch_norm=False, use_dynamic_weight=False,
-    )
+    embed = _make_embed()
     embed.eval()
 
     images = torch.randn(1, 3, 32, 32)
@@ -238,10 +235,7 @@ def test_patch_embed_levels_info_cls_sentinel(torch_available: bool, fixed_seed:
     from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
 
     torch.manual_seed(42)
-    embed = HilbertNativePatchEmbed(
-        channels=3, dim=64, base_patch_size=4, max_level=8,
-        conv_layers=2, use_batch_norm=False, use_dynamic_weight=False,
-    )
+    embed = _make_embed()
     embed.eval()
 
     images = torch.randn(1, 3, 32, 32)

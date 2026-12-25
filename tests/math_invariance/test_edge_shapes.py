@@ -63,7 +63,7 @@ def test_rope_v3_vs_v2_edge_shape_matrix(
     torch.manual_seed(42)
     v2 = DirectionAwareSubspacedRoPE_V2(dim=D, max_level=L)
     torch.manual_seed(42)
-    v3 = DirectionAwareSubspacedRoPE(dim=D, max_level=L)
+    v3 = DirectionAwareSubspacedRoPE(dim=D, level_capacity=L)
     v2.delta_theta.data.fill_(1e-4)
     v3.delta_theta.data.fill_(1e-4)
 
@@ -156,13 +156,16 @@ def test_patch_embed_v3_edge_shape_matrix(
 ) -> None:
     """V3 PatchEmbed 在 7 种 (B, num_tokens) 组合下 forward 不崩溃且 shape 正确。"""
     import torch
+    from fractal_curve_vit.core.contract import FractalViTConfig, derive_static_spec
     from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
 
     torch.manual_seed(42)
-    embed = HilbertNativePatchEmbed(
-        channels=3, dim=64, base_patch_size=4, max_level=8,
+    cfg = FractalViTConfig(
+        channels=3, dim=64, base_patch_size=4, heads=1, dim_head=64, num_classes=2,
         conv_layers=2, use_batch_norm=False, use_dynamic_weight=False,
+        rope_mode="none",
     )
+    embed = HilbertNativePatchEmbed(cfg, derive_static_spec(cfg))
     embed.eval()
 
     images = torch.randn(B, 3, 32, 32)
@@ -195,7 +198,7 @@ def test_rope_v3_gradient_robustness_edge_n(
     from fractal_curve_vit.models.fractal_rope import DirectionAwareSubspacedRoPE
 
     torch.manual_seed(42)
-    v3 = DirectionAwareSubspacedRoPE(dim=64, max_level=8)
+    v3 = DirectionAwareSubspacedRoPE(dim=64, level_capacity=8)
     v3.train()
 
     x = torch.randn(2, 4, N, 64, requires_grad=True)

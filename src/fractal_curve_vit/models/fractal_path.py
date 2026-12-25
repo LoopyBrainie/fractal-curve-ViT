@@ -22,6 +22,7 @@ from typing import Optional
 import torch
 import torch.nn as nn
 
+from fractal_curve_vit.core.constants import EMBEDDING_INIT_STD
 from fractal_curve_vit.core.curve_hilbert import HilbertCurve
 
 
@@ -227,14 +228,11 @@ class OrientationExtractor(nn.Module):
     未给深度时，对层级取均值后做同样的钳制。查表索引必须是 long。
     """
 
-    def __init__(self, max_level: int = 8, embedding_dim: int = 64) -> None:
+    def __init__(self, embedding_dim: int = 64) -> None:
         super().__init__()
-        if max_level < 1:
-            raise ValueError(f"max_level must be positive, got {max_level}")
-        self.max_level = max_level
         self.embedding_dim = embedding_dim
         self.direction_embedding = nn.Embedding(4, embedding_dim)
-        nn.init.normal_(self.direction_embedding.weight, std=0.02)
+        nn.init.normal_(self.direction_embedding.weight, std=EMBEDDING_INIT_STD)
 
     def forward(
         self,

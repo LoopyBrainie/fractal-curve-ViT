@@ -25,7 +25,7 @@ class _Levels:
 
 def test_low_precision_input_still_uses_fp32_rotation() -> None:
     dim, max_level = 16, 2
-    rope = DirectionAwareSubspacedRoPE(dim=dim, max_level=max_level)
+    rope = DirectionAwareSubspacedRoPE(dim=dim, level_capacity=max_level)
     with torch.no_grad():
         rope.delta_theta.zero_()
     paths = torch.tensor([[[1, 0]]])

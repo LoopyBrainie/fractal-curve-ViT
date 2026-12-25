@@ -30,15 +30,15 @@ def test_levels_info_field_is_max_level() -> None:
     assert "max_depth" not in LevelsInfo.__dataclass_fields__
 
 
-def test_patch_embed_and_model_use_max_level_for_fractal_depth() -> None:
+def test_patch_embed_and_model_use_level_capacity_contract() -> None:
     embed_params = inspect.signature(HilbertNativePatchEmbed.__init__).parameters
     model_params = inspect.signature(FractalCurveViT.__init__).parameters
-    assert "max_level" in embed_params
-    assert "max_level" in model_params
+    assert "max_level" not in embed_params
+    assert "max_level" not in model_params
     assert "max_depth" not in embed_params
     assert "max_depth" not in model_params
-    # transformer 网络层数仍叫 depth，与分形 max_level 区分。
-    assert "depth" in model_params
+    # 唯一构造入口为 config
+    assert "config" in model_params
 
 
 def test_no_max_depth_in_fractal_api_source() -> None:

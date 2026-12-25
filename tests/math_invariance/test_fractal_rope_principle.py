@@ -37,7 +37,7 @@ def _audited_inv_freq(dim: int, num_freqs: int, macro_ratio: float, macro_base: 
 
 
 def test_depth_zero_is_identity() -> None:
-    rope = DirectionAwareSubspacedRoPE(dim=16, max_level=2)
+    rope = DirectionAwareSubspacedRoPE(dim=16, level_capacity=2)
     x = torch.randn(1, 2, 4, 16)
     levels = _Levels(
         torch.randint(0, 4, (1, 4, 2)),
@@ -48,7 +48,7 @@ def test_depth_zero_is_identity() -> None:
 
 def test_only_levels_strictly_below_depth_rotate() -> None:
     dim, max_level = 16, 2
-    rope = DirectionAwareSubspacedRoPE(dim=dim, max_level=max_level)
+    rope = DirectionAwareSubspacedRoPE(dim=dim, level_capacity=max_level)
     with torch.no_grad():
         rope.delta_theta.zero_()
     paths = torch.tensor([[[1, 2]]])
@@ -73,7 +73,7 @@ def test_only_levels_strictly_below_depth_rotate() -> None:
 
 def test_direction_recurrence_uses_next_dir_table() -> None:
     dim, max_level = 16, 2
-    rope = DirectionAwareSubspacedRoPE(dim=dim, max_level=max_level)
+    rope = DirectionAwareSubspacedRoPE(dim=dim, level_capacity=max_level)
     with torch.no_grad():
         rope.delta_theta.zero_()
     paths = torch.tensor([[[1, 3]]])

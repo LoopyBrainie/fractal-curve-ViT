@@ -26,7 +26,18 @@ from typing import TYPE_CHECKING, Dict, Tuple
 import torch
 import torch.nn as nn
 
-from fractal_curve_vit.core.constants import HilbertTopologyLUT, compute_max_level
+from fractal_curve_vit.core.constants import (
+    DEAD_GRAD_NORM,
+    EPS,
+    MAX_LEVEL_CAPACITY,
+    ROPE_BASE,
+    ROPE_DELTA_THETA_INIT,
+    ROPE_MACRO_BASE,
+    ROPE_MACRO_RATIO,
+    HilbertTopologyLUT,
+    compute_max_level,
+)
+from fractal_curve_vit.core.contract import validate_c4_divisibility
 
 if TYPE_CHECKING:
     from fractal_curve_vit.core.levels_info import LevelsInfo
@@ -57,46 +68,25 @@ class DirectionAwareSubspacedRoPE(nn.Module):
     def __init__(
         self,
         dim: int,
-        max_level: int = 8,
-        base: float = 10000.0,
+        level_capacity: int = MAX_LEVEL_CAPACITY,
         initial_dir: int = 0,
-        macro_ratio: float = 0.5,
-        macro_base: float = 1000.0,
     ) -> None:
-        """初始化 DirectionAwareSubspacedRoPE。
-
-        Args:
-            dim: 总维度 D (必须为偶数)
-            max_level: 最大层级 L_max
-            base: RoPE 频率基准 (默认 10000.0)
-            initial_dir: 初始方向状态 (默认 0=Up)
-            macro_ratio: 宏观子空间占比 (默认 0.5)
-            macro_base: 宏观频率基准 (默认 1000.0)
-        """
+        """初始化 DirectionAwareSubspacedRoPE（静态容量 ``level_capacity``，频率参数源自 T3）。"""
         super().__init__()
         if dim % 2 != 0:
             raise ValueError(f"dim must be even, got {dim}")
 
         self.dim = dim
-        self.max_level = max_level
-        self.base = base
+        self.level_capacity = level_capacity
+        self.base = ROPE_BASE
         self.initial_dir = initial_dir
-        self.macro_ratio = macro_ratio
-        self.macro_base = macro_base
+        self.macro_ratio = ROPE_MACRO_RATIO
+        self.macro_base = ROPE_MACRO_BASE
 
-        # 子空间维度 (C4: 必须为正偶数且严格整除)
-        if max_level < 1:
-            raise ValueError(f"max_level must be positive, got {max_level}")
-        if dim % max_level != 0:
-            raise ValueError(
-                f"dim ({dim}) must be divisible by max_level ({max_level})."
-            )
-        self.dim_per_subspace = dim // max_level
-        if self.dim_per_subspace < 2 or self.dim_per_subspace % 2 != 0:
-            raise ValueError(
-                f"dim_per_subspace ({self.dim_per_subspace}) must be even and positive. "
-                f"Consider using dim divisible by 2 * max_level."
-            )
+        # 子空间维度 (C4: 统一复用 core.contract.validate_c4_divisibility)
+        self.dim_per_subspace = validate_c4_divisibility(
+            dim, level_capacity, context="DirectionAwareSubspacedRoPE"
+        )
 
         # 静态 Hilbert 查找表（register_buffer 模式，零 LRU cache）
         self.lut = HilbertTopologyLUT()
@@ -110,17 +100,18 @@ class DirectionAwareSubspacedRoPE(nn.Module):
 
         # 频率展宽因子 — 分段设计（macro + micro）
         num_freqs = self.dim_per_subspace // 2
-        macro_freqs = int(num_freqs * macro_ratio)
+        macro_freqs = int(num_freqs * self.macro_ratio)
         micro_freqs = num_freqs - macro_freqs
         k_indices = torch.arange(num_freqs, dtype=torch.float32)
-        macro_inv_freq = torch.pow(macro_base, -2.0 * k_indices[:macro_freqs] / dim)
-        micro_inv_freq = torch.pow(base, -2.0 * k_indices[macro_freqs:] / dim)
+        macro_inv_freq = torch.pow(self.macro_base, -2.0 * k_indices[:macro_freqs] / dim)
+        micro_inv_freq = torch.pow(self.base, -2.0 * k_indices[macro_freqs:] / dim)
         inv_freq = torch.cat([macro_inv_freq, micro_inv_freq], dim=0)
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
         # P2 FIX：可学习 Δθ，与 LCA 深度挂钩
-        # 初始化 1e-4 — 极小扰动，仅打破对称性，避免训练初期破坏已有拓扑序
-        self.delta_theta = nn.Parameter(torch.full((max_level + 1, num_freqs), 1e-4))
+        self.delta_theta = nn.Parameter(
+            torch.full((level_capacity + 1, num_freqs), ROPE_DELTA_THETA_INIT)
+        )
 
         # 诊断缓存（GPU native tensors；detach().cpu() 在 boundary 进行）
         self._diagnostic_cache: Dict[str, torch.Tensor] = {}
@@ -150,7 +141,7 @@ class DirectionAwareSubspacedRoPE(nn.Module):
             x_rot: [B, H, N, D_head] 旋转后张量（数学上等价于原版双重循环）
         """
         B, H, N, D = x.shape
-        L = self.max_level
+        L = self.level_capacity
         D_s = D // L
 
         if D_s * L != D:
@@ -253,7 +244,7 @@ class DirectionAwareSubspacedRoPE(nn.Module):
         theta = base_theta.unsqueeze(-1) * self.inv_freq.view(1, 1, 1, K)  # [B, N, L, K]
 
         # 可学习 Δθ（按深度索引，显式转 FP32 防 BF16/FP16 参数下采样精度丢失）
-        depths_clamped = depths.clamp(0, self.max_level)  # [B, N]
+        depths_clamped = depths.clamp(0, self.level_capacity)  # [B, N]
         delta = self.delta_theta[depths_clamped].to(dtype=torch.float32)  # [B, N, K]
         theta = theta + delta.unsqueeze(2)  # [B, N, L, K]
 
@@ -299,7 +290,7 @@ class DirectionAwareSubspacedRoPE(nn.Module):
 
         x, levels_info = inputs[0], inputs[1]
         paths = levels_info.paths
-        depths = levels_info.depths.clamp(0, self.max_level).long()
+        depths = levels_info.depths.clamp(0, self.level_capacity).long()
 
         # 重算 dirs / std_quads（与 forward 等价的轻量 gather 操作）
         dirs = self._compute_dirs_vectorized(paths)
@@ -318,7 +309,7 @@ class DirectionAwareSubspacedRoPE(nn.Module):
             self._diagnostic_cache["directions/dist_l"] = dir_dist[3]
 
             # 方向熵（向量化）
-            dir_dist_safe = torch.clamp(dir_dist, min=1e-8)
+            dir_dist_safe = torch.clamp(dir_dist, min=DEAD_GRAD_NORM)
             entropy = -(dir_dist_safe * torch.log(dir_dist_safe)).sum()
             self._diagnostic_cache["directions/entropy"] = entropy
 
@@ -373,7 +364,7 @@ class DirectionAwareSubspacedRoPE(nn.Module):
             self._diagnostic_cache["normConservation/input_norm_mean"] = input_norm
             self._diagnostic_cache["normConservation/output_norm_mean"] = output_norm
             self._diagnostic_cache["normConservation/norm_ratio"] = output_norm / (
-                input_norm + 1e-6
+                input_norm + EPS
             )
 
     # ==================================================================
@@ -430,7 +421,7 @@ def resolve_c4_max_level(
     image_size: int | Tuple[int, int],
     min_patch_size: int,
     dim_topo: int,
-    max_level_limit: int = 8,
+    max_level_limit: int = MAX_LEVEL_CAPACITY,
 ) -> int:
     """解析满足 C4 约束（``dim_topo % (2 * max_level) == 0``）的合法 ``max_level``。
 
@@ -465,7 +456,7 @@ class Cartesian2DRoPE(nn.Module):
     ``forward`` 直接返回 ``(cos φ, sin φ)``，``apply_rotation`` 在 FP32 下直接执行旋转。
     """
 
-    def __init__(self, dim: int, theta: float = 10000.0) -> None:
+    def __init__(self, dim: int, theta: float = ROPE_BASE) -> None:
         super().__init__()
         if dim < 4 or dim % 4 != 0:
             raise ValueError(f"dim must be a positive multiple of 4 for 2D Axial RoPE, got {dim}")

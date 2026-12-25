@@ -42,32 +42,30 @@ def test_blocked_position_stays_sentinel_after_lca_add() -> None:
 
 
 def test_enabled_bias_changes_logits_and_is_off_by_default() -> None:
+    from fractal_curve_vit.core.constants import MAX_LEVEL_CAPACITY
+    from fractal_curve_vit.core.contract import FractalViTConfig
     from fractal_curve_vit.core.levels_info import LevelsInfo
     from fractal_curve_vit.models.fractal_vit import FractalCurveViT
 
     torch.manual_seed(0)
     off = FractalCurveViT(
-        dim=32, heads=1, dim_head=32, num_classes=3, depth=1, max_level=4
+        FractalViTConfig(dim=32, heads=1, dim_head=32, num_classes=3, depth=1)
     )
     on = FractalCurveViT(
-        dim=32,
-        heads=1,
-        dim_head=32,
-        num_classes=3,
-        depth=1,
-        max_level=4,
-        use_lca_bias=True,
+        FractalViTConfig(
+            dim=32, heads=1, dim_head=32, num_classes=3, depth=1, use_lca_bias=True
+        )
     )
     on.load_state_dict(off.state_dict())
     off.eval()
     on.eval()
-    data = torch.zeros(1, 3, 5, dtype=torch.long)
+    data = torch.zeros(1, 3, MAX_LEVEL_CAPACITY + 1, dtype=torch.long)
     data[0, 1, 0] = 1
     data[0, 1, -1] = 2
     data[0, 2, 0] = 1
     data[0, 2, 1] = 1
     data[0, 2, -1] = 2
-    levels = LevelsInfo(data, max_level=4)
+    levels = LevelsInfo(data, max_level=MAX_LEVEL_CAPACITY)
     tokens = torch.randn(1, 3, 32)
     left = off(tokens, levels)
     right = on(tokens, levels)

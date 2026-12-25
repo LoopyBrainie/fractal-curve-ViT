@@ -12,8 +12,8 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 
+from fractal_curve_vit.core.contract import FractalViTConfig
 from fractal_curve_vit.models.fractal_vit import FractalCurveViT
-from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
 
 
 class _Token:
@@ -31,16 +31,19 @@ def _splits() -> list[SimpleNamespace]:
 
 def test_full_train_step_produces_finite_gradients() -> None:
     torch.manual_seed(0)
-    embed = HilbertNativePatchEmbed(
-        channels=3, dim=32, base_patch_size=4, max_level=4,
-        conv_layers=1, use_batch_norm=False,
-    )
     model = FractalCurveViT(
-        dim=32, heads=1, dim_head=32, num_classes=3, depth=2,
-        max_level=4, patch_embed=embed,
+        FractalViTConfig(
+            dim=32,
+            heads=1,
+            dim_head=32,
+            num_classes=3,
+            depth=2,
+            conv_layers=1,
+            use_batch_norm=False,
+        )
     )
     model.train()
-    images = torch.randn(2, 3, 16, 16)
+    images = torch.randn(2, 3, 32, 32)
     stats = model.forward_image(images, _splits())
 
     assert stats.logits.dtype == torch.float32
@@ -58,17 +61,20 @@ def test_full_train_step_produces_finite_gradients() -> None:
 
 def test_logits_stay_within_clamp_times_alpha() -> None:
     torch.manual_seed(1)
-    embed = HilbertNativePatchEmbed(
-        channels=3, dim=32, base_patch_size=4, max_level=4,
-        conv_layers=1, use_batch_norm=False,
-    )
     model = FractalCurveViT(
-        dim=32, heads=1, dim_head=32, num_classes=3, depth=1,
-        max_level=4, patch_embed=embed,
+        FractalViTConfig(
+            dim=32,
+            heads=1,
+            dim_head=32,
+            num_classes=3,
+            depth=1,
+            conv_layers=1,
+            use_batch_norm=False,
+        )
     )
     model.eval()
     with torch.no_grad():
         model.alpha_modulator.logit_scale = 2.0
-        stats = model.forward_image(torch.randn(2, 3, 16, 16), _splits())
+        stats = model.forward_image(torch.randn(2, 3, 32, 32), _splits())
     # clamp 在 alpha 之前：|logits| <= 10 * |alpha|
     assert stats.logits.abs().max().item() <= 10.0 * 2.0 + 1e-4

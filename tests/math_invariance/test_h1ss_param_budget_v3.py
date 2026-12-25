@@ -6,13 +6,14 @@
 
 from __future__ import annotations
 
+from fractal_curve_vit.core.constants import HMFT_K_HARD_GLOBAL_POOL
 from fractal_curve_vit.models.hilbert_splitter import HilbertOptimalSplitter
 
 A6_PARAM_LIMIT = 10_000
 
 
 def test_h1ss_stays_under_documented_parameter_budget() -> None:
-    splitter = HilbertOptimalSplitter()
+    splitter = HilbertOptimalSplitter(k=HMFT_K_HARD_GLOBAL_POOL)
     count = sum(parameter.numel() for parameter in splitter.parameters())
     assert count < A6_PARAM_LIMIT
     assert count == 7

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from fractal_curve_vit.core.contract import FractalViTConfig
 from fractal_curve_vit.models.fractal_vit import FractalCurveViT
 from fractal_curve_vit.models.swiglu import tensor_core_mlp_dim
 
@@ -21,11 +22,6 @@ def test_documented_widths() -> None:
 
 def test_default_head_uses_ratio() -> None:
     model = FractalCurveViT(
-        dim=256,
-        heads=4,
-        dim_head=64,
-        num_classes=10,
-        depth=1,
-        max_level=2,
+        FractalViTConfig(dim=256, heads=4, dim_head=64, num_classes=10, depth=1)
     )
     assert model.blocks[0].ff.swiglu.hidden_dim == 704

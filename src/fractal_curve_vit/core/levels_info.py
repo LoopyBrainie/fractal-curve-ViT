@@ -2,8 +2,8 @@
 
 命名规范（彻底敲定）
 --------------------
-- ``max_level``：图像分形深度，即四叉树最大细分层级 / 路径长度 L。配置与模型属性一律用此名。
-- ``depths``：per-token 分形深度，每个 token 实际所在深度（``[-1, max_level]``，-1 为 padding）。
+- ``max_level``：静态路径长度 / 容量上限（默认对应 ``MAX_LEVEL_CAPACITY``）。
+- ``depths``：per-token 分形深度，每个 token 实际所在深度（``[-1, level_capacity]``，-1 为 padding）。
 - ``depth``：transformer 网络层数（block 数），与分形深度是不同概念，保留 depth 之名。
 分形深度的规范属性是 ``max_level``；上限不以 depth 命名（depth 专指网络层数）。
 

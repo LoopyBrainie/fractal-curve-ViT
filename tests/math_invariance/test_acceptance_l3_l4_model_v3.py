@@ -27,7 +27,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from fractal_curve_vit.core.constants import HMFT_K_HARD_GLOBAL_POOL
+from fractal_curve_vit.core.constants import HMFT_K_HARD_GLOBAL_POOL, MAX_LEVEL_CAPACITY
+from fractal_curve_vit.core.contract import FractalViTConfig, derive_static_spec
 from fractal_curve_vit.core.levels_info import LevelsInfo
 from fractal_curve_vit.models.fractal_vit import FractalCurveViT
 from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
@@ -40,11 +41,31 @@ class _Tok:
         self.region = SimpleNamespace(x1=x1, y1=y1, x2=x2, y2=y2)
 
 
+def _make_embed(
+    dim: int = 32,
+    conv_layers: int = 3,
+    *,
+    use_embed_rope: bool = False,
+    heads: int = 1,
+) -> HilbertNativePatchEmbed:
+    cfg = FractalViTConfig(
+        channels=3,
+        dim=dim,
+        heads=heads,
+        dim_head=dim,
+        num_classes=2,
+        base_patch_size=4,
+        conv_layers=conv_layers,
+        use_batch_norm=False,
+        rope_mode="none",
+        use_embed_rope=use_embed_rope,
+    )
+    return HilbertNativePatchEmbed(cfg, derive_static_spec(cfg))
+
+
 def test_patch_embed_fpn_conv_has_no_dead_parameters() -> None:
     torch.manual_seed(0)
-    embed = HilbertNativePatchEmbed(
-        channels=3, dim=32, base_patch_size=4, max_level=4, conv_layers=3, use_batch_norm=False
-    )
+    embed = _make_embed(dim=32, conv_layers=3)
     assert isinstance(embed.fpn_conv[0], torch.nn.Identity)
     images = torch.randn(2, 3, 32, 32)
     splits = [
@@ -67,10 +88,7 @@ def test_patch_embed_interpolated_pool_no_tolist_and_multibatch_exact() -> None:
     assert "torch.unique" not in src
 
     torch.manual_seed(0)
-    embed = HilbertNativePatchEmbed(
-        channels=3, dim=8, base_patch_size=4, max_level=4, conv_layers=1,
-        use_batch_norm=False, use_interpolated_pooling=True,
-    )
+    embed = _make_embed(dim=8, conv_layers=1)
     features = torch.randn(3, 8, 4, 4)
     boxes = torch.tensor(
         [
@@ -91,27 +109,20 @@ def test_patch_embed_interpolated_pool_no_tolist_and_multibatch_exact() -> None:
 
 
 def test_patch_embed_handles_nondivisible_max_level_c4() -> None:
-    embed = HilbertNativePatchEmbed(
-        channels=3, dim=64, base_patch_size=4, max_level=7, conv_layers=1, use_batch_norm=False
-    )
+    # Gate 2: use_embed_rope=True 时不满足 C4 整除立即 fail-fast（不再静默降级为 None）
+    with pytest.raises(ValueError, match="C4 violation"):
+        _make_embed(dim=20, conv_layers=1, use_embed_rope=True)
+    embed = _make_embed(dim=32, conv_layers=1, use_embed_rope=False)
     assert embed.rope_fractal is None
     images = torch.randn(1, 3, 16, 16)
     splits = [SimpleNamespace(num_tokens=1, tokens=[_Tok(2, 0, 0, 4, 4)])]
     out = embed(images, splits)
-    assert out.tokens.shape == (1, 2, 64)
+    assert out.tokens.shape == (1, 2, 32)
 
 
 def test_patch_embed_forward_tensors_matches_split_results() -> None:
     torch.manual_seed(0)
-    embed = HilbertNativePatchEmbed(
-        channels=3,
-        dim=32,
-        base_patch_size=4,
-        max_level=4,
-        conv_layers=2,
-        use_batch_norm=False,
-        use_interpolated_pooling=True,
-    ).eval()
+    embed = _make_embed(dim=32, conv_layers=2).eval()
     images = torch.randn(2, 3, 32, 32)
     boxes = torch.tensor(
         [
@@ -139,15 +150,21 @@ def test_patch_embed_forward_tensors_matches_split_results() -> None:
 
 
 def test_transformer_block_empty_levels_and_bf16() -> None:
-    blk = FractalTransformerBlock(dim=16, heads=1, dim_head=16, mlp_dim=32, max_level=2)
-    empty_lv = LevelsInfo(torch.empty(1, 0, 3, dtype=torch.long), max_level=2)
-    x = torch.randn(1, 0, 16)
+    cfg = FractalViTConfig(
+        dim=32, heads=1, dim_head=32, num_classes=2, rope_mode="dual", override_mlp_dim=64
+    )
+    spec = derive_static_spec(cfg)
+    blk = FractalTransformerBlock(dim=32, heads=1, dim_head=32, static_spec=spec)
+    empty_lv = LevelsInfo(torch.empty(1, 0, spec.level_capacity + 1, dtype=torch.long), max_level=spec.level_capacity)
+    x = torch.randn(1, 0, 32)
     out = blk(x, empty_lv)
-    assert out.shape == (1, 0, 16)
+    assert out.shape == (1, 0, 32)
 
     blk_bf16 = blk.to(torch.bfloat16)
-    xb = torch.randn(1, 4, 16, dtype=torch.bfloat16, requires_grad=True)
-    lv = LevelsInfo(torch.tensor([[[0, 0, 0], [1, 0, 1], [0, 1, 2], [0, 0, -1]]]), max_level=2)
+    xb = torch.randn(1, 4, 32, dtype=torch.bfloat16, requires_grad=True)
+    data = torch.zeros(1, 4, spec.level_capacity + 1, dtype=torch.long)
+    data[..., -1] = torch.tensor([[0, 1, 2, -1]])
+    lv = LevelsInfo(data, max_level=spec.level_capacity)
     yb = blk_bf16(xb, lv)
     assert yb.dtype == torch.bfloat16
     assert torch.isfinite(yb).all()
@@ -158,21 +175,22 @@ def test_transformer_block_empty_levels_and_bf16() -> None:
 def test_vit_r7_h_ignores_padding_tokens() -> None:
     torch.manual_seed(0)
     model = FractalCurveViT(
-        dim=16, heads=1, dim_head=16, num_classes=3, depth=1, max_level=2, pool="cls"
+        FractalViTConfig(dim=32, heads=1, dim_head=32, num_classes=3, depth=1, pool="cls")
     ).eval()
     with torch.no_grad():
         model.alpha_modulator.alpha_raw.fill_(1.5)
-    tokens_short = torch.randn(1, 3, 16)
-    data_short = torch.tensor([[[0, 0, 0], [1, 0, 2], [0, 1, 2]]], dtype=torch.long)
-    lv_short = LevelsInfo(data_short, max_level=2)
+    L = MAX_LEVEL_CAPACITY
+    tokens_short = torch.randn(1, 3, 32)
+    data_short = torch.zeros(1, 3, L + 1, dtype=torch.long)
+    data_short[..., -1] = torch.tensor([[0, 2, 2]])
+    lv_short = LevelsInfo(data_short, max_level=L)
     mask_short = torch.ones(1, 1, 1, 3, dtype=torch.bool)
 
-    tokens_pad = torch.cat([tokens_short, torch.zeros(1, 3, 16)], dim=1)
-    data_pad = torch.cat(
-        [data_short, torch.tensor([[[0, 0, -1], [0, 0, -1], [0, 0, -1]]], dtype=torch.long)],
-        dim=1,
-    )
-    lv_pad = LevelsInfo(data_pad, max_level=2)
+    tokens_pad = torch.cat([tokens_short, torch.zeros(1, 3, 32)], dim=1)
+    pad_tail = torch.zeros(1, 3, L + 1, dtype=torch.long)
+    pad_tail[..., -1] = -1
+    data_pad = torch.cat([data_short, pad_tail], dim=1)
+    lv_pad = LevelsInfo(data_pad, max_level=L)
     mask_pad = torch.tensor([[[[True, True, True, False, False, False]]]])
 
     with torch.no_grad():
@@ -183,17 +201,16 @@ def test_vit_r7_h_ignores_padding_tokens() -> None:
 
 def test_vit_has_learnable_cls_token_and_fp32_logits() -> None:
     torch.manual_seed(0)
-    embed = HilbertNativePatchEmbed(
-        channels=3, dim=32, base_patch_size=4, max_level=4, conv_layers=1, use_batch_norm=False
-    )
     model = FractalCurveViT(
-        dim=32, heads=1, dim_head=32, num_classes=3, depth=1, max_level=4, patch_embed=embed
+        FractalViTConfig(
+            dim=32, heads=1, dim_head=32, num_classes=3, depth=1, conv_layers=1, use_batch_norm=False
+        )
     )
     assert isinstance(model.cls_token, torch.nn.Parameter)
     assert model.cls_token.shape == (1, 1, 32)
     assert len(model._nan_grad_hooks) == 0
 
-    images = torch.randn(2, 3, 16, 16)
+    images = torch.randn(2, 3, 32, 32)
     splits = [SimpleNamespace(num_tokens=2, tokens=[_Tok(2, 0, 0, 4, 4), _Tok(3, 4, 0, 8, 4)]) for _ in range(2)]
     stats = model.forward_image(images, splits)
     stats.logits.sum().backward()
@@ -203,10 +220,12 @@ def test_vit_has_learnable_cls_token_and_fp32_logits() -> None:
 
     # BF16 模型仍产出 FP32 logits（§2.2）
     model_bf16 = FractalCurveViT(
-        dim=32, heads=1, dim_head=32, num_classes=3, depth=1, max_level=4
+        FractalViTConfig(dim=32, heads=1, dim_head=32, num_classes=3, depth=1)
     ).to(torch.bfloat16)
     x_bf16 = torch.randn(1, 3, 32, dtype=torch.bfloat16)
-    lv = LevelsInfo(torch.tensor([[[0, 0, 0, 0, 0], [1, 0, 0, 0, 1], [0, 1, 0, 0, 2]]]), max_level=4)
+    data = torch.zeros(1, 3, MAX_LEVEL_CAPACITY + 1, dtype=torch.long)
+    data[..., -1] = torch.tensor([[0, 1, 2]])
+    lv = LevelsInfo(data, max_level=MAX_LEVEL_CAPACITY)
     st = model_bf16(x_bf16, lv)
     assert st.logits.dtype == torch.float32
     assert torch.isfinite(st.logits).all()
@@ -214,11 +233,11 @@ def test_vit_has_learnable_cls_token_and_fp32_logits() -> None:
 
 def test_vit_forward_scored_batched_zero_sync_and_ste_grad() -> None:
     torch.manual_seed(0)
-    embed = HilbertNativePatchEmbed(
-        channels=3, dim=16, base_patch_size=4, max_level=2, conv_layers=1, use_batch_norm=False
-    )
     model = FractalCurveViT(
-        dim=16, heads=1, dim_head=16, num_classes=2, depth=1, max_level=2, patch_embed=embed
+        FractalViTConfig(
+            dim=32, heads=1, dim_head=32, num_classes=2, depth=1,
+            conv_layers=1, use_batch_norm=False, override_num_tokens_k=HMFT_K_HARD_GLOBAL_POOL,
+        )
     )
     src = inspect.getsource(FractalCurveViT.forward_scored)
     assert "split_results_from_mask" not in src
@@ -232,7 +251,7 @@ def test_vit_forward_scored_batched_zero_sync_and_ste_grad() -> None:
     scores = torch.randn(2, 12, requires_grad=True)
 
     stats = model.forward_scored(images, boxes, depths, scores, hard=False)
-    assert torch.equal(stats.num_tokens, torch.tensor([HMFT_K_HARD_GLOBAL_POOL, HMFT_K_HARD_GLOBAL_POOL]))
+    assert torch.equal(stats.num_tokens, torch.tensor([min(HMFT_K_HARD_GLOBAL_POOL, 12)] * 2))
     stats.logits.sum().backward()
     assert model.candidate_splitter.smoother.conv.weight.grad is not None
     assert torch.isfinite(model.candidate_splitter.smoother.conv.weight.grad).all()
@@ -242,17 +261,12 @@ def test_vit_forward_scored_batched_zero_sync_and_ste_grad() -> None:
 
 
 def test_vit_validates_patch_embed_contract() -> None:
-    embed = HilbertNativePatchEmbed(
-        channels=3, dim=16, base_patch_size=4, max_level=4, conv_layers=1, use_batch_norm=False
+    # Gate 1: FractalCurveViT 自建 patch_embed，禁止外部注入 patch_embed 或 max_level
+    sig = inspect.signature(FractalCurveViT.__init__)
+    assert "patch_embed" not in sig.parameters
+    assert "max_level" not in sig.parameters
+    model = FractalCurveViT(
+        FractalViTConfig(dim=32, heads=1, dim_head=32, num_classes=2, depth=0, use_batch_norm=False)
     )
-    with pytest.raises(ValueError, match="max_level"):
-        FractalCurveViT(dim=16, heads=1, dim_head=16, num_classes=2, depth=0, max_level=2, patch_embed=embed)
-
-    bare = FractalCurveViT(dim=16, heads=1, dim_head=16, num_classes=2, depth=0, max_level=2)
-    with pytest.raises(RuntimeError, match="patch_embed"):
-        bare.forward_scored(
-            torch.zeros(1, 3, 16, 16),
-            torch.zeros(1, 10, 4),
-            torch.ones(1, 10, dtype=torch.long),
-            torch.randn(1, 10),
-        )
+    assert isinstance(model.patch_embed, HilbertNativePatchEmbed)
+    assert model.patch_embed.level_capacity == model.level_capacity

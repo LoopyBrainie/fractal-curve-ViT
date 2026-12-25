@@ -27,10 +27,12 @@ import pytest
 import torch
 from torch import nn
 
+from fractal_curve_vit.core.constants import (
+    GRAD_SCALER_BACKOFF_FACTOR,
+    GRAD_SCALER_GROWTH_INTERVAL,
+    GRAD_SCALER_INIT_SCALE,
+)
 from fractal_curve_vit.training import (
-    BACKOFF_FACTOR,
-    GROWTH_INTERVAL,
-    INIT_SCALE,
     configure_cuda,
     fractal_grad_scaler,
 )
@@ -136,9 +138,9 @@ def test_nan_guard_still_classifies_nan_and_inf() -> None:
 
 
 def test_training_helpers_match_documented_constants() -> None:
-    assert INIT_SCALE == 2048.0
-    assert GROWTH_INTERVAL == 500
-    assert BACKOFF_FACTOR == 0.5
+    assert GRAD_SCALER_INIT_SCALE == 2048.0
+    assert GRAD_SCALER_GROWTH_INTERVAL == 500
+    assert GRAD_SCALER_BACKOFF_FACTOR == 0.5
     assert fractal_grad_scaler(enabled=False) is None
     scaler = fractal_grad_scaler(enabled=True, device="cpu")
     assert scaler is not None

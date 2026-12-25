@@ -1,11 +1,10 @@
 """分辨率无关的四叉树候选网格与轻量区域打分头。
 
 - ``QuadtreeCandidateGrid``：构造期按 PyTorch ``(gy, gx)`` 行主序预计算并注册
-  归一化 ``[0, 1]`` 静态非持久化 buffer（零运行时 dict 缓存、零图断裂、自动设备迁移），
-  复用 ``fractal_path.quadrant_paths`` 与 ``HilbertCurve.xy_to_d_batch``。
-- ``extract_candidate_features``：对 ``SharedConv`` 特征做静态多尺度 ``adaptive_avg_pool2d``。
-- ``RegionScorer``：``LayerNorm → Linear(bias=False) + active depth_bias``（参数量 < 3K，
-  满足 A6 上限 < 10K）。
+  归一化 ``[0, 1]`` 静态非持久化 buffer。
+- ``extract_candidate_features``：对 ``SharedConv`` 特征固定跑满静态多尺度池化
+  ``min_level..max_capacity``（无越界抛错，保证跨分辨率计算图拓扑一致）。
+- ``RegionScorer``：``LayerNorm → Linear(bias=False) + active depth_bias``。
 - ``UniformGridGenerator``：2 幂精确均匀网格基线。
 """
 
@@ -15,6 +14,11 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from fractal_curve_vit.core.constants import (
+    CAND_MAX_LEVEL_LIMIT,
+    CAND_MIN_LEVEL_DEFAULT,
+    MAX_LEVEL_CAPACITY,
+)
 from fractal_curve_vit.core.curve_hilbert import HilbertCurve
 from fractal_curve_vit.models.fractal_path import quadrant_paths
 
@@ -24,21 +28,23 @@ class QuadtreeCandidateGrid(nn.Module):
 
     def __init__(
         self,
-        cand_min_level: int = 1,
-        cand_max_level: int = 4,
-        max_level: int = 4,
+        *,
+        min_level: int = CAND_MIN_LEVEL_DEFAULT,
+        max_capacity: int = CAND_MAX_LEVEL_LIMIT,
+        level_capacity: int = MAX_LEVEL_CAPACITY,
     ) -> None:
         super().__init__()
-        if not (0 <= cand_min_level <= cand_max_level <= max_level):
+        if not (0 <= min_level <= max_capacity <= level_capacity):
             raise ValueError(
-                f"Expected 0 <= cand_min_level <= cand_max_level <= max_level, "
-                f"got cand_min_level={cand_min_level}, cand_max_level={cand_max_level}, max_level={max_level}"
+                f"Expected 0 <= min_level <= max_capacity <= level_capacity, "
+                f"got min_level={min_level}, max_capacity={max_capacity}, "
+                f"level_capacity={level_capacity}"
             )
-        self.cand_min_level = cand_min_level
-        self.cand_max_level = cand_max_level
-        self.max_level = max_level
+        self.min_level = min_level
+        self.max_capacity = max_capacity
+        self.level_capacity = level_capacity
 
-        grid_max = 1 << max_level if max_level > 0 else 1
+        grid_max = 1 << level_capacity if level_capacity > 0 else 1
         box_chunks: list[Tensor] = []
         depth_chunks: list[Tensor] = []
         path_chunks: list[Tensor] = []
@@ -48,12 +54,11 @@ class QuadtreeCandidateGrid(nn.Module):
 
         level_offset: dict[int, int] = {}
         offset = 0
-        for level in range(cand_min_level, cand_max_level + 1):
+        for level in range(min_level, max_capacity + 1):
             side = 1 << level
             count = side * side
             level_offset[level] = offset
 
-            # 行主序 (gy, gx)，与 adaptive_avg_pool2d.flatten(2).transpose(1, 2) 严格 1:1 对齐
             gy, gx = torch.meshgrid(
                 torch.arange(side, dtype=torch.long),
                 torch.arange(side, dtype=torch.long),
@@ -72,8 +77,8 @@ class QuadtreeCandidateGrid(nn.Module):
                 ),
                 dim=-1,
             )
-            shift = max_level - level
-            paths = quadrant_paths(gx_f << shift, gy_f << shift, max_level)
+            shift = level_capacity - level
+            paths = quadrant_paths(gx_f << shift, gy_f << shift, level_capacity)
 
             cx_grid = (((gx_f * 2 + 1) * grid_max) // (2 * side)).clamp(0, grid_max - 1)
             cy_grid = (((gy_f * 2 + 1) * grid_max) // (2 * side)).clamp(0, grid_max - 1)
@@ -84,7 +89,7 @@ class QuadtreeCandidateGrid(nn.Module):
             path_chunks.append(paths)
             dist_chunks.append(distances)
 
-            if level > cand_min_level:
+            if level > min_level:
                 parent_side = side // 2
                 parent_idx = level_offset[level - 1] + (gy_f // 2) * parent_side + (gx_f // 2)
                 child_idx = offset + torch.arange(count, dtype=torch.long)
@@ -111,26 +116,24 @@ class QuadtreeCandidateGrid(nn.Module):
 
 def extract_candidate_features(
     shared_features: Tensor,
-    cand_min_level: int,
-    cand_max_level: int,
+    min_level: int,
+    max_capacity: int,
 ) -> Tensor:
-    """对 ``shared_features [B, D, H', W']`` 按静态多尺度池化提取候选特征 ``[B, N_cand, D]``。"""
+    """对 ``shared_features [B, D, H', W']`` 固定跑满静态多尺度池化 ``[B, N_cand_cap, D]``。
+
+    不在 ``2**max_capacity > min(H', W')`` 时抛出 ``ValueError``；超出当前分辨率的层由
+    前向纯张量掩码 ``depths <= active_max_t`` 屏蔽，保证不同分辨率走一致的计算图。
+    """
     if shared_features.ndim != 4:
         raise ValueError(
             f"shared_features must be 4D [B, D, H', W'], got {tuple(shared_features.shape)}"
         )
-    if cand_min_level < 0 or cand_max_level < cand_min_level:
+    if min_level < 0 or max_capacity < min_level:
         raise ValueError(
-            f"Expected 0 <= cand_min_level <= cand_max_level, got [{cand_min_level}, {cand_max_level}]"
-        )
-    min_spatial = min(int(shared_features.shape[-2]), int(shared_features.shape[-1]))
-    max_grid = 1 << cand_max_level
-    if max_grid > min_spatial:
-        raise ValueError(
-            f"2**cand_max_level ({max_grid}) exceeds shared_features min spatial size ({min_spatial})"
+            f"Expected 0 <= min_level <= max_capacity, got [{min_level}, {max_capacity}]"
         )
     chunks: list[Tensor] = []
-    for level in range(cand_min_level, cand_max_level + 1):
+    for level in range(min_level, max_capacity + 1):
         side = 1 << level
         pooled = F.adaptive_avg_pool2d(shared_features, (side, side))
         chunks.append(pooled.flatten(2).transpose(1, 2))
@@ -140,21 +143,26 @@ def extract_candidate_features(
 class RegionScorer(nn.Module):
     """轻量区域打分头：``LayerNorm → Linear(bias=False) + active depth_bias``。"""
 
-    def __init__(self, dim: int, cand_min_level: int, cand_max_level: int) -> None:
+    def __init__(
+        self,
+        dim: int,
+        min_level: int = CAND_MIN_LEVEL_DEFAULT,
+        max_capacity: int = CAND_MAX_LEVEL_LIMIT,
+    ) -> None:
         super().__init__()
-        if cand_min_level < 0 or cand_max_level < cand_min_level:
+        if min_level < 0 or max_capacity < min_level:
             raise ValueError(
-                f"Expected 0 <= cand_min_level <= cand_max_level, got [{cand_min_level}, {cand_max_level}]"
+                f"Expected 0 <= min_level <= max_capacity, got [{min_level}, {max_capacity}]"
             )
-        self.cand_min_level = cand_min_level
-        self.cand_max_level = cand_max_level
+        self.min_level = min_level
+        self.max_capacity = max_capacity
         self.norm = nn.LayerNorm(dim)
         self.proj = nn.Linear(dim, 1, bias=False)
-        self.depth_bias = nn.Embedding(cand_max_level - cand_min_level + 1, 1)
+        self.depth_bias = nn.Embedding(max_capacity - min_level + 1, 1)
         nn.init.zeros_(self.depth_bias.weight)
 
     def forward(self, cand_features: Tensor, cand_depths: Tensor) -> Tensor:
-        idx = (cand_depths - self.cand_min_level).clamp(0, self.cand_max_level - self.cand_min_level)
+        idx = (cand_depths - self.min_level).clamp(0, self.max_capacity - self.min_level)
         bias = self.depth_bias(idx)
         return (self.proj(self.norm(cand_features)) + bias).squeeze(-1)
 
@@ -162,18 +170,23 @@ class RegionScorer(nn.Module):
 class UniformGridGenerator(nn.Module):
     """2 幂精确均匀网格生成器，复用 ``QuadtreeCandidateGrid`` 静态 buffer。"""
 
-    def __init__(self, grid_level: int, max_level: int) -> None:
+    def __init__(
+        self,
+        grid_level: int,
+        level_capacity: int = MAX_LEVEL_CAPACITY,
+    ) -> None:
         super().__init__()
-        if not (0 <= grid_level <= max_level):
+        if not (0 <= grid_level <= level_capacity):
             raise ValueError(
-                f"Expected 0 <= grid_level <= max_level, got grid_level={grid_level}, max_level={max_level}"
+                f"Expected 0 <= grid_level <= level_capacity, "
+                f"got grid_level={grid_level}, level_capacity={level_capacity}"
             )
         self.grid_level = grid_level
-        self.max_level = max_level
+        self.level_capacity = level_capacity
         self.grid = QuadtreeCandidateGrid(
-            cand_min_level=grid_level,
-            cand_max_level=grid_level,
-            max_level=max_level,
+            min_level=grid_level,
+            max_capacity=grid_level,
+            level_capacity=level_capacity,
         )
         self.num_tokens = self.grid.num_candidates
 

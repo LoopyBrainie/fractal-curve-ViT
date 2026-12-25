@@ -66,24 +66,31 @@ def test_weights_sum_to_one_over_valid() -> None:
 
 
 def test_model_weighted_pool_end_to_end() -> None:
+    from fractal_curve_vit.core.constants import MAX_LEVEL_CAPACITY
+    from fractal_curve_vit.core.contract import FractalViTConfig
     from fractal_curve_vit.core.levels_info import LevelsInfo
     from fractal_curve_vit.models.fractal_vit import FractalCurveViT
 
     torch.manual_seed(0)
     model = FractalCurveViT(
-        dim=16,
-        heads=1,
-        dim_head=16,
-        num_classes=2,
-        depth=0,
-        max_level=2,
-        pool="weighted",
-        use_final_norm=False,
+        FractalViTConfig(
+            dim=16,
+            heads=1,
+            dim_head=16,
+            num_classes=2,
+            depth=0,
+            pool="weighted",
+            rope_mode="none",
+            use_final_norm=False,
+        )
     )
     model.eval()
     tokens = torch.randn(1, 4, 16)
-    data = torch.tensor([[[0, 0, 0], [1, 0, 2], [0, 1, 1], [0, 0, -1]]], dtype=torch.long)
-    levels = LevelsInfo(data, max_level=2)
+    data = torch.zeros(1, 4, MAX_LEVEL_CAPACITY + 1, dtype=torch.long)
+    data[0, 1, 0] = 1
+    data[0, 2, 1] = 1
+    data[0, :, -1] = torch.tensor([0, 2, 1, -1])
+    levels = LevelsInfo(data, max_level=MAX_LEVEL_CAPACITY)
     probs = torch.tensor([[999.0, 3.0, 1.0, 99.0]])
     with torch.no_grad():
         stats = model(tokens, levels, split_probs=probs)

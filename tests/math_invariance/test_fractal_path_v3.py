@@ -212,7 +212,7 @@ class TestCommonAncestor:
 class TestOrientationExtractor:
     def test_depth_mask_drops_tail(self) -> None:
         torch.manual_seed(0)
-        extractor = OrientationExtractor(max_level=4, embedding_dim=8)
+        extractor = OrientationExtractor(embedding_dim=8)
         paths = torch.zeros(1, 1, 4, dtype=torch.long)  # every level flips
         # directions = [1, 2, 3, 0]; depth=2 keeps [1, 2] → sum 3
         with torch.no_grad():
@@ -221,7 +221,7 @@ class TestOrientationExtractor:
         assert torch.allclose(masked, raw)
 
     def test_unmasked_mean_is_differentiable(self) -> None:
-        extractor = OrientationExtractor(max_level=3, embedding_dim=4)
+        extractor = OrientationExtractor(embedding_dim=4)
         paths = torch.tensor([[[0, 3, 1]]])
         out = extractor(paths)
         out.sum().backward()

@@ -3,9 +3,6 @@
     h = Attn(LayerNorm(x))
     x = x + DropPath(h · gate)
     x = x + DropPath(FFN(x) · gate)
-
-FFN 自己做归一化，块内不再加第二层 LayerNorm。``use_residual_gate=False`` 时
-退化为标准残差 ``gate = 1.0``。没有层级信息时，门取深度 0 的权重。
 """
 
 from __future__ import annotations
@@ -13,7 +10,8 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from fractal_curve_vit.models.manifold_attention import ManifoldNativeAttention, RopeMode
+from fractal_curve_vit.core.contract import FFNType, RopeMode, StaticModelSpec
+from fractal_curve_vit.models.manifold_attention import ManifoldNativeAttention
 from fractal_curve_vit.models.swiglu import AdaptiveFractalFeedForward
 
 
@@ -43,45 +41,38 @@ class FractalTransformerBlock(nn.Module):
         dim: int,
         heads: int,
         dim_head: int,
-        mlp_dim: int,
+        static_spec: StaticModelSpec,
+        *,
         dropout: float = 0.0,
         drop_path: float = 0.0,
-        max_level: int = 8,
-        ffn_type: str = "swiglu",
-        macro_ratio: float = 0.5,
-        macro_base: float = 1000.0,
+        ffn_type: FFNType = "swiglu",
         rope_mode: RopeMode = "dual",
-        phys_ratio: float = 0.25,
         use_residual_gate: bool = True,
         use_value_ste_gate: bool = False,
     ) -> None:
         super().__init__()
         self.dim = dim
-        self.max_level = max_level
+        self.level_capacity = static_spec.level_capacity
         self.use_residual_gate = use_residual_gate
         self.norm1 = nn.LayerNorm(dim)
         self.attention = ManifoldNativeAttention(
             dim=dim,
             heads=heads,
             dim_head=dim_head,
-            max_level=max_level,
+            static_spec=static_spec,
             dropout=dropout,
-            macro_ratio=macro_ratio,
-            macro_base=macro_base,
             rope_mode=rope_mode,
-            phys_ratio=phys_ratio,
             use_value_ste_gate=use_value_ste_gate,
         )
         self.ff = AdaptiveFractalFeedForward(
             dim=dim,
-            hidden_dim=mlp_dim,
+            hidden_dim=static_spec.mlp_dim,
             dropout=dropout,
-            max_level=max_level,
             ffn_type=ffn_type,
         )
         self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
         if use_residual_gate:
-            self._residual_gate: nn.Embedding | None = nn.Embedding(max_level + 1, 1)
+            self._residual_gate: nn.Embedding | None = nn.Embedding(self.level_capacity + 1, 1)
             nn.init.zeros_(self._residual_gate.weight)
         else:
             self._residual_gate = None
@@ -106,7 +97,7 @@ class FractalTransformerBlock(nn.Module):
             return 1.0
         if levels_info is None or levels_info.depths.numel() == 0:
             return torch.sigmoid(self._residual_gate.weight[0])
-        depths = levels_info.depths.to(dtype=torch.long).clamp(0, self.max_level)
+        depths = levels_info.depths.to(dtype=torch.long).clamp(0, self.level_capacity)
         return torch.sigmoid(self._residual_gate(depths))
 
 

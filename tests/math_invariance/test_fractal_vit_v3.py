@@ -14,12 +14,13 @@ from pathlib import Path
 
 import torch
 
-from fractal_curve_vit.core.constants import LOGIT_CLAMP_BOUND
+from fractal_curve_vit.core.constants import LOGIT_CLAMP_BOUND, MAX_LEVEL_CAPACITY
+from fractal_curve_vit.core.contract import FractalViTConfig
 from fractal_curve_vit.models.fractal_vit import FractalCurveViT, LogitsClamp
 
 
 class _Levels:
-    def __init__(self, depths: torch.Tensor, max_level: int = 2) -> None:
+    def __init__(self, depths: torch.Tensor, max_level: int = MAX_LEVEL_CAPACITY) -> None:
         self.depths = depths
         self.paths = torch.zeros(*depths.shape, max_level, dtype=torch.long)
         self.data = depths
@@ -36,14 +37,16 @@ def test_clamp_bound_is_ten() -> None:
 def test_cls_pool_and_clamp_before_alpha() -> None:
     torch.manual_seed(0)
     model = FractalCurveViT(
-        dim=16,
-        heads=1,
-        dim_head=16,
-        mlp_dim=32,
-        num_classes=3,
-        depth=1,
-        pool="cls",
-        use_final_norm=False,
+        FractalViTConfig(
+            dim=32,
+            heads=1,
+            dim_head=32,
+            override_mlp_dim=64,
+            num_classes=3,
+            depth=1,
+            pool="cls",
+            use_final_norm=False,
+        )
     )
     model.eval()
     with torch.no_grad():
@@ -57,7 +60,7 @@ def test_cls_pool_and_clamp_before_alpha() -> None:
             block.attention.proj.bias.zero_()
             block.ff.swiglu.w_gate.weight.zero_()
             block.ff.swiglu.w_gate.bias = None
-    tokens = torch.randn(2, 4, 16)
+    tokens = torch.randn(2, 4, 32)
     levels = _Levels(torch.tensor([[0, 1, -1, 2], [1, 1, 0, -1]]))
     stats = model(tokens, levels)
     torch.testing.assert_close(stats.features, tokens[:, 0], atol=1e-5, rtol=1e-5)
@@ -71,14 +74,17 @@ def test_cls_pool_and_clamp_before_alpha() -> None:
 
 def test_mean_pool_ignores_padding() -> None:
     model = FractalCurveViT(
-        dim=4,
-        heads=1,
-        dim_head=16,
-        mlp_dim=32,
-        num_classes=2,
-        depth=0,
-        pool="mean",
-        use_final_norm=False,
+        FractalViTConfig(
+            dim=4,
+            heads=1,
+            dim_head=4,
+            override_mlp_dim=64,
+            num_classes=2,
+            depth=0,
+            pool="mean",
+            rope_mode="none",
+            use_final_norm=False,
+        )
     )
     tokens = torch.tensor([[[999.0, 999.0, 0.0, 0.0], [1.0, 3.0, 0.0, 0.0], [5.0, 7.0, 0.0, 0.0], [100.0, 100.0, 0.0, 0.0]]])
     levels = _Levels(torch.tensor([[0, 1, 2, -1]]), max_level=2)

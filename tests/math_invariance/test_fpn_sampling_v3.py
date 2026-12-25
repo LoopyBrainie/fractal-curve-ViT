@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import torch
 
+from fractal_curve_vit.core.contract import FractalViTConfig, derive_static_spec
 from fractal_curve_vit.models.patch_embed import (
     HilbertNativePatchEmbed,
     fpn_level,
@@ -28,15 +29,19 @@ def test_closed_depth_bins() -> None:
 
 
 def test_select_fpn_level_uses_relative_ref_max_level() -> None:
-    embed = HilbertNativePatchEmbed(
+    cfg = FractalViTConfig(
         channels=3,
         dim=8,
+        heads=1,
+        dim_head=8,
+        num_classes=2,
         base_patch_size=4,
-        max_level=4,
         conv_layers=3,
         use_batch_norm=False,
+        rope_mode="none",
     )
-    depths = torch.tensor([1, 2, 3, 4])
+    embed = HilbertNativePatchEmbed(cfg, derive_static_spec(cfg))
+    depths = torch.tensor([3, 4, 5, 6])
     torch.testing.assert_close(
         embed._select_fpn_level(depths),
         torch.tensor([2, 2, 1, 0]),
@@ -59,14 +64,18 @@ def test_roi_align_receives_closed_sampling_ratio(monkeypatch) -> None:
         return torch.zeros(count, dim, 1, 1)
 
     monkeypatch.setattr("torchvision.ops.roi_align", fake_roi_align)
-    embed = HilbertNativePatchEmbed(
+    cfg = FractalViTConfig(
         channels=3,
         dim=8,
+        heads=1,
+        dim_head=8,
+        num_classes=2,
         base_patch_size=4,
-        max_level=8,
         conv_layers=1,
         use_batch_norm=False,
+        rope_mode="none",
     )
+    embed = HilbertNativePatchEmbed(cfg, derive_static_spec(cfg))
     features = torch.zeros(1, 8, 4, 4)
     boxes = torch.tensor([[0.0, 0.0, 0.0, 2.0, 2.0]] * 3)
     depths = torch.tensor([2, 4, 5])

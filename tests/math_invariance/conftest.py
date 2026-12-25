@@ -140,7 +140,7 @@ def make_rope_pair(torch_available: bool, fixed_seed: None):
         torch.manual_seed(42)  # 双实例化前再次固定种子,确保参数 init 一致
         v2 = DirectionAwareSubspacedRoPE_V2(dim=dim, max_level=max_level)
         torch.manual_seed(42)
-        v3 = DirectionAwareSubspacedRoPE(dim=dim, max_level=max_level)
+        v3 = DirectionAwareSubspacedRoPE(dim=dim, level_capacity=max_level)
         return v2, v3
 
     return _make

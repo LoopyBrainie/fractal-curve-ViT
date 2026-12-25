@@ -27,7 +27,7 @@ FractalCurveViT Utilities Layer — Dynamic Shape Stabilizer (PyTorch 2.12 Nativ
 - **零图断裂（graph_break_count == 0）**:输出形状固定为 [B, max_bucket, ...],
   消除动态 shape 控制流（Dynamo 无法 trace `if pad_len > 0: F.pad(..., pad_len)`）
 - 零 Attention 手动展开（attn mask 通过 SDPA 兼容的 [B, max_bucket] bool 路径）
-- **Memory trade-off**:总是分配 max_bucket=2048 的 buffer（即使 K=100），
+- **Memory trade-off**:总是分配 max_bucket=8192 的 buffer（即使 K=100），
   对换来 cudagraphs 全图捕获兼容性。attn_mask 标识有效位置,
   注意力计算前必须应用 mask（标准 ViT 模式,BERT/LLaMA 同构）。
 
@@ -50,6 +50,11 @@ from typing import Optional, Tuple
 import torch
 import torch.nn as nn
 
+
+from fractal_curve_vit.core.constants import (
+    SHAPE_HIGH_FREQ_BUCKETS,
+    SHAPE_LOW_FREQ_BUCKETS,
+)
 
 class ShapeStabilizer(nn.Module):
     """形状稳定器：将动态 K 映射到固定桶中（支持非线性桶）。
@@ -79,14 +84,10 @@ class ShapeStabilizer(nn.Module):
         8192
     """
 
-    # 缺省桶配置 — 与 INVARIANTS_AND_AUDIT §2.4 保持一致
-    DEFAULT_LOW_FREQ_BUCKETS: Tuple[int, ...] = (128, 256, 512)
-    DEFAULT_HIGH_FREQ_BUCKETS: Tuple[int, ...] = (1024, 2048, 4096, 8192)
-
     def __init__(
         self,
-        low_frequency_buckets: Tuple[int, ...] = DEFAULT_LOW_FREQ_BUCKETS,
-        high_frequency_buckets: Tuple[int, ...] = DEFAULT_HIGH_FREQ_BUCKETS,
+        low_frequency_buckets: Tuple[int, ...] = SHAPE_LOW_FREQ_BUCKETS,
+        high_frequency_buckets: Tuple[int, ...] = SHAPE_HIGH_FREQ_BUCKETS,
     ) -> None:
         """初始化非线性桶集合。
 
@@ -256,7 +257,7 @@ class ShapeStabilizer(nn.Module):
         **L3 重构后契约**:与 pad_to_bucket 一致,总是输出 max_bucket 大小,
         k_bucket 参数为向后兼容保留(不再决定 shape)。零图断裂。
 
-        **Memory trade-off**:与 pad_to_bucket 相同,分配 max_bucket=2048 buffer,
+        **Memory trade-off**:与 pad_to_bucket 相同,分配 max_bucket=8192 buffer,
         attn_mask 在 caller 侧标识有效位置。
 
         Args:

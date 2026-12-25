@@ -41,15 +41,21 @@ def test_shallow_depth_samples_coarser_downsampled_map(monkeypatch) -> None:
         count, dim = boxes.shape[0], features.shape[1]
         return torch.zeros(count, dim, 1, 1)
 
+    from fractal_curve_vit.core.contract import FractalViTConfig, derive_static_spec
+
     monkeypatch.setattr("torchvision.ops.roi_align", fake_roi_align)
-    embed = HilbertNativePatchEmbed(
+    cfg = FractalViTConfig(
         channels=3,
         dim=4,
+        heads=1,
+        dim_head=4,
+        num_classes=2,
         base_patch_size=4,
-        max_level=6,
         conv_layers=3,
         use_batch_norm=False,
+        rope_mode="none",
     )
+    embed = HilbertNativePatchEmbed(cfg, derive_static_spec(cfg))
     pyramid = [
         torch.zeros(1, 4, 8, 8),  # FPN_0 (finest)
         torch.zeros(1, 4, 4, 4),  # FPN_1

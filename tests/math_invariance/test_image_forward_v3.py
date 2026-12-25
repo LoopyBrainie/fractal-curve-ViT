@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import torch
 
+from fractal_curve_vit.core.contract import FractalViTConfig, derive_static_spec
 from fractal_curve_vit.models.fractal_vit import FractalCurveViT
 from fractal_curve_vit.models.manifold_attention import attention_mask_from_depths
 from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
@@ -34,15 +35,17 @@ def _splits() -> list[SimpleNamespace]:
 
 
 def test_unused_slots_are_padding_and_cls_stays_valid() -> None:
-    embed = HilbertNativePatchEmbed(
+    cfg = FractalViTConfig(
         channels=3,
         dim=32,
-        base_patch_size=4,
-        max_level=4,
+        heads=1,
+        dim_head=32,
+        num_classes=3,
         conv_layers=1,
         use_batch_norm=False,
     )
-    images = torch.randn(2, 3, 16, 16)
+    embed = HilbertNativePatchEmbed(cfg, derive_static_spec(cfg))
+    images = torch.randn(2, 3, 32, 32)
     output = embed(images, _splits())
     depths = output.levels_info[..., -1]
     torch.testing.assert_close(depths[0], torch.tensor([0, 2, -1, -1]))
@@ -60,31 +63,25 @@ def test_unused_slots_are_padding_and_cls_stays_valid() -> None:
 
 def test_padding_cannot_change_cls_logits() -> None:
     torch.manual_seed(0)
-    embed = HilbertNativePatchEmbed(
-        channels=3,
-        dim=32,
-        base_patch_size=4,
-        max_level=4,
-        conv_layers=1,
-        use_batch_norm=False,
-    )
     model = FractalCurveViT(
-        dim=32,
-        heads=1,
-        dim_head=32,
-        mlp_dim=64,
-        num_classes=3,
-        depth=1,
-        max_level=4,
-        patch_embed=embed,
+        FractalViTConfig(
+            dim=32,
+            heads=1,
+            dim_head=32,
+            override_mlp_dim=64,
+            num_classes=3,
+            depth=1,
+            conv_layers=1,
+            use_batch_norm=False,
+        )
     )
     model.eval()
-    images = torch.randn(2, 3, 16, 16)
+    images = torch.randn(2, 3, 32, 32)
     clean = model.forward_image(images, _splits())
     from fractal_curve_vit.core.levels_info import LevelsInfo
 
-    embedded = embed(images, _splits())
-    info = LevelsInfo(embedded.levels_info, model.max_level)
+    embedded = model.patch_embed(images, _splits())
+    info = LevelsInfo(embedded.levels_info, model.level_capacity)
     poisoned = embedded.tokens.detach().clone()
     poisoned[:, 0:1] = model.cls_token.detach().expand(poisoned.shape[0], -1, -1)
     poisoned[0, 2] = 1.0e3
@@ -101,6 +98,6 @@ def test_padding_cannot_change_cls_logits() -> None:
     assert clean.shared_features.shape[1] == 32
     assert model.depth == 1
     fresh = FractalCurveViT(
-        dim=32, heads=1, dim_head=32, mlp_dim=64, num_classes=3, max_level=4
+        FractalViTConfig(dim=32, heads=1, dim_head=32, override_mlp_dim=64, num_classes=3)
     )
     assert len(fresh.blocks) == 12

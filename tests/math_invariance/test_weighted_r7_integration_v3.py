@@ -10,6 +10,8 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from fractal_curve_vit.core.constants import MAX_LEVEL_CAPACITY
+from fractal_curve_vit.core.contract import FractalViTConfig
 from fractal_curve_vit.core.levels_info import LevelsInfo
 from fractal_curve_vit.core.measure_auxiliary_loss import (
     R12AuxLoss,
@@ -21,22 +23,25 @@ from fractal_curve_vit.models.fractal_vit import FractalCurveViT
 def test_weighted_r7_training_step_finite_and_differentiable() -> None:
     torch.manual_seed(0)
     model = FractalCurveViT(
-        dim=16, heads=1, dim_head=16, num_classes=3, depth=1, max_level=2, pool="weighted"
+        FractalViTConfig(dim=32, heads=1, dim_head=32, num_classes=3, depth=1, pool="weighted")
     )
     model.train()
-    tokens = torch.randn(2, 4, 16)
-    data = torch.tensor(
-        [[[0, 0, 0], [1, 0, 1], [0, 0, 2], [0, 0, -1]],
-         [[0, 0, 0], [0, 0, 1], [1, 0, 2], [1, 0, 2]]], dtype=torch.long
-    )
-    levels = LevelsInfo(data, max_level=2)
+    L = MAX_LEVEL_CAPACITY
+    tokens = torch.randn(2, 4, 32)
+    data = torch.zeros(2, 4, L + 1, dtype=torch.long)
+    data[0, 1, 0] = 1
+    data[0, :, -1] = torch.tensor([0, 1, 2, -1])
+    data[1, 2, 0] = 1
+    data[1, 3, 0] = 1
+    data[1, :, -1] = torch.tensor([0, 1, 2, 2])
+    levels = LevelsInfo(data, max_level=L)
     split_probs = torch.rand(2, 4, requires_grad=True)
 
     stats = model(tokens, levels, split_probs=split_probs)
     task = F.cross_entropy(stats.logits, torch.tensor([0, 2]))
 
     r12 = R12AuxLoss()
-    p_batch = batch_depth_distribution(levels.depths, max_level=2)
+    p_batch = batch_depth_distribution(levels.depths, max_level=L)
     skew = r12.alpha_skew * r12.compute_l_skew(p_batch)
     loss = task + skew
     loss.backward()
@@ -54,12 +59,16 @@ def test_weighted_r7_training_step_finite_and_differentiable() -> None:
 def test_r7_modulation_scales_weighted_logits() -> None:
     torch.manual_seed(1)
     model = FractalCurveViT(
-        dim=16, heads=1, dim_head=16, num_classes=3, depth=0, max_level=2, pool="weighted"
+        FractalViTConfig(
+            dim=16, heads=1, dim_head=16, num_classes=3, depth=0, pool="weighted", rope_mode="none"
+        )
     )
     model.eval()
     tokens = torch.randn(1, 3, 16)
-    data = torch.tensor([[[0, 0, 0], [1, 0, 1], [0, 0, 2]]], dtype=torch.long)
-    levels = LevelsInfo(data, max_level=2)
+    data = torch.zeros(1, 3, MAX_LEVEL_CAPACITY + 1, dtype=torch.long)
+    data[0, 1, 0] = 1
+    data[0, :, -1] = torch.tensor([0, 1, 2])
+    levels = LevelsInfo(data, max_level=MAX_LEVEL_CAPACITY)
     probs = torch.ones(1, 3)
     with torch.no_grad():
         base = model(tokens, levels, split_probs=probs).logits

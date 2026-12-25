@@ -1,20 +1,8 @@
 """可选的 Hilbert-ordered 1.5-entmax splitter。# ABLATION ONLY
 
 默认路径仍是 H1SS。本模块只在调用方显式导入时使用。
-
-1.5-entmax 解的是 Tsallis 熵变分问题::
-
-    entmax_1.5(z) = argmax_{p in simplex} <z, p> - H_1.5(p)
-    p_i = relu(z_i / 2 - tau)^2
-
-源仓库的 CSS 迭代不满足这个阈值刻画，也不平移不变，因此不作为契约。
-入口 logits 仍钳到 [-10, 10]。选择流按文档::
-
-    combined = Linear(features) + HilbertConv(features)
-    scores = mean_channel(entmax_1.5(combined, dim=token))
-    mask = topk(scores)
-
-``depth < 0`` 是 padding sentinel，不参与 top-k。
+入口 logits 钳到 [-LOGIT_CLAMP_BOUND, LOGIT_CLAMP_BOUND]。
+``depth < 0`` 是 padding sentinel，结合可选 ``valid_mask`` 共同屏蔽无效候选。
 """
 
 from __future__ import annotations
@@ -23,9 +11,11 @@ import torch
 from torch import nn
 from torch.autograd import Function
 
-from fractal_curve_vit.core.constants import LOGIT_CLAMP_BOUND
-
-LOGIT_BOUND = LOGIT_CLAMP_BOUND
+from fractal_curve_vit.core.constants import (
+    ATTENTION_MASK_FILL,
+    ENTMAX_DENOM_EPS,
+    LOGIT_CLAMP_BOUND,
+)
 
 
 class _EntmaxGradFirewall(Function):
@@ -40,8 +30,8 @@ class _EntmaxGradFirewall(Function):
     def backward(ctx, grad_output: torch.Tensor):  # type: ignore[override]
         ctx.counter.add_((~torch.isfinite(grad_output)).to(dtype=ctx.counter.dtype).sum())
         safe = torch.nan_to_num(
-            grad_output, nan=0.0, posinf=LOGIT_BOUND, neginf=-LOGIT_BOUND
-        ).clamp(-LOGIT_BOUND, LOGIT_BOUND)
+            grad_output, nan=0.0, posinf=LOGIT_CLAMP_BOUND, neginf=-LOGIT_CLAMP_BOUND
+        ).clamp(-LOGIT_CLAMP_BOUND, LOGIT_CLAMP_BOUND)
         return safe, None
 
 
@@ -64,7 +54,7 @@ def _entmax15_tau(scaled: torch.Tensor, dim: int) -> torch.Tensor:
 
 
 class _Entmax15(Function):
-    """精确 1.5-entmax。反向用支撑集上的 Tsallis 雅可比，零质量坐标梯度为 0。"""
+    """精确 1.5-entmax。反向在 FP32 下执行分母钳制与 Tsallis 雅可比后回转原 dtype。"""
 
     @staticmethod
     def forward(ctx, logits: torch.Tensor, dim: int) -> torch.Tensor:  # type: ignore[override]
@@ -79,18 +69,21 @@ class _Entmax15(Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):  # type: ignore[override]
         (output,) = ctx.saved_tensors
-        gppr = output.sqrt()
-        grad = grad_output * gppr
-        denom = gppr.sum(dim=ctx.dim, keepdim=True).clamp(min=1e-12)
+        out_fp32 = output.to(dtype=torch.float32)
+        grad_fp32 = grad_output.to(dtype=torch.float32)
+        gppr = out_fp32.sqrt()
+        grad = grad_fp32 * gppr
+        denom = gppr.sum(dim=ctx.dim, keepdim=True).clamp(min=ENTMAX_DENOM_EPS)
         correction = grad.sum(dim=ctx.dim, keepdim=True) / denom
-        return grad - correction * gppr, None
+        result = grad - correction * gppr
+        return result.to(dtype=grad_output.dtype), None
 
 
 def entmax_1_5(logits: torch.Tensor, dim: int = -1) -> torch.Tensor:
     """把 logits 映成单纯形上的 1.5-entmax。``dim`` 是归一化维。"""
     if dim < 0:
         dim += logits.dim()
-    return _Entmax15.apply(logits.clamp(-LOGIT_BOUND, LOGIT_BOUND), dim)
+    return _Entmax15.apply(logits.clamp(-LOGIT_CLAMP_BOUND, LOGIT_CLAMP_BOUND), dim)
 
 
 class HilbertLocalComplexity(nn.Module):
@@ -136,20 +129,36 @@ class HilbertOrderedEntmaxSplitter(nn.Module):
         self.complexity = HilbertLocalComplexity(dim)
         self.register_buffer("nonfinite_grad_count", torch.zeros((), dtype=torch.long))
 
+    def _combine_valid_mask(
+        self,
+        depths: torch.Tensor,
+        scores: torch.Tensor,
+        valid_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        valid = depths >= 0
+        if valid_mask is not None:
+            vm = valid_mask.to(device=scores.device, dtype=torch.bool)
+            if vm.ndim == 1 and valid.ndim == 2:
+                vm = vm.unsqueeze(0)
+            valid = valid & vm
+        return valid.expand_as(scores)
+
     def select_topk_ste_with_probs(
         self,
         features: torch.Tensor,
         hilbert_order: torch.Tensor,
         depths: torch.Tensor,
         k: int,
+        valid_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """返回与 H1SS 同构的 ``(mask_ste, selected, soft_probs)``。"""
+        """返回与 H1SS 同构的 ``(mask_ste, selected, soft_probs)``（无 Gumbel 噪声）。"""
         combined = self.feature_proj(features) + self.complexity(features, hilbert_order)
         dense = entmax_1_5(combined, dim=1)
         scores = dense.mean(dim=-1)
         if self.enable_grad_firewall:
             scores = _EntmaxGradFirewall.apply(scores, self.nonfinite_grad_count)
-        selectable = torch.where(depths >= 0, scores, torch.full_like(scores, -1.0e4))
+        valid = self._combine_valid_mask(depths, scores, valid_mask)
+        selectable = torch.where(valid, scores, torch.full_like(scores, ATTENTION_MASK_FILL))
         n_cand = scores.shape[-1]
         k_eff = min(k, n_cand)
         if k_eff >= n_cand:
@@ -160,8 +169,11 @@ class HilbertOrderedEntmaxSplitter(nn.Module):
         else:
             selected = selectable.topk(k_eff, dim=-1).indices
             hard_mask = torch.zeros_like(scores).scatter_(1, selected, 1.0)
-        mask_ste = (hard_mask - scores).detach() + scores
-        return mask_ste, selected, scores
+        valid_f = valid.to(dtype=scores.dtype)
+        soft_masked = scores * valid_f
+        hard_masked = hard_mask * valid_f
+        mask_ste = ((hard_masked - soft_masked).detach() + soft_masked) * valid_f
+        return mask_ste, selected, soft_masked
 
     def forward(
         self,
@@ -169,15 +181,18 @@ class HilbertOrderedEntmaxSplitter(nn.Module):
         hilbert_order: torch.Tensor,
         depths: torch.Tensor,
         k: int,
+        valid_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         combined = self.feature_proj(features) + self.complexity(features, hilbert_order)
         dense = entmax_1_5(combined, dim=1)
         scores = dense.mean(dim=-1)
         if self.enable_grad_firewall:
             scores = _EntmaxGradFirewall.apply(scores, self.nonfinite_grad_count)
-        selectable = torch.where(depths >= 0, scores, torch.full_like(scores, -1.0e4))
+        valid = self._combine_valid_mask(depths, scores, valid_mask)
+        selectable = torch.where(valid, scores, torch.full_like(scores, ATTENTION_MASK_FILL))
         chosen = selectable.topk(min(k, scores.shape[-1]), dim=-1).indices
         mask = selectable.new_zeros(selectable.shape, dtype=torch.bool).scatter_(1, chosen, True)
+        mask = mask & valid
         return mask, scores
 
 

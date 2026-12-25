@@ -10,18 +10,24 @@ from types import SimpleNamespace
 
 import torch
 
+from fractal_curve_vit.core.constants import MAX_LEVEL_CAPACITY
+from fractal_curve_vit.core.contract import FractalViTConfig, derive_static_spec
 from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
 
 
 def test_empty_split_keeps_batch_and_cls_slot() -> None:
-    embed = HilbertNativePatchEmbed(
+    cfg = FractalViTConfig(
         channels=3,
         dim=8,
+        heads=1,
+        dim_head=8,
+        num_classes=2,
         base_patch_size=4,
-        max_level=4,
         conv_layers=1,
         use_batch_norm=False,
+        rope_mode="none",
     )
+    embed = HilbertNativePatchEmbed(cfg, derive_static_spec(cfg))
     with torch.no_grad():
         embed.norm.bias.fill_(0.25)
         embed.norm.weight.fill_(1.0)
@@ -29,7 +35,7 @@ def test_empty_split_keeps_batch_and_cls_slot() -> None:
     empty = [SimpleNamespace(num_tokens=0, tokens=[]) for _ in range(3)]
     output = embed(images, empty)
     assert output.tokens.shape == (3, 1, 8)
-    assert output.levels_info.shape == (3, 1, 5)
+    assert output.levels_info.shape == (3, 1, MAX_LEVEL_CAPACITY + 1)
     assert output.num_patch_tokens == 0
     assert torch.all(output.levels_info[:, 0, 0] == -1)
     torch.testing.assert_close(output.tokens, torch.full((3, 1, 8), 0.25))

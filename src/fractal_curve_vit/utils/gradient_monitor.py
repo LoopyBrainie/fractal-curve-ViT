@@ -9,9 +9,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from fractal_curve_vit.core.constants import GRAD_CLAMP_BOUND
-
-DEAD_GRAD_NORM = 1e-8
+from fractal_curve_vit.core.constants import DEAD_GRAD_NORM, GRAD_CLAMP_BOUND
 
 
 def sanitize_grad(grad: torch.Tensor) -> torch.Tensor:
@@ -77,4 +75,4 @@ class GradientFlowMonitor(nn.Module):
         }
 
 
-__all__ = ["DEAD_GRAD_NORM", "GradientFlowMonitor", "sanitize_grad"]
+__all__ = ["GradientFlowMonitor", "sanitize_grad"]

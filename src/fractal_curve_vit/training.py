@@ -1,7 +1,7 @@
 """训练数值设置与最小闭环工具。
 
 包含：
-- ``fractal_grad_scaler``: 文档指定的 GradScaler 参数（2048 / 500 / 0.5）。
+- ``fractal_grad_scaler``: 使用 ``core/constants.py`` 锁定的 GradScaler 常量（2048 / 500 / 0.5）。
 - ``configure_cuda``: CUDA TF32 / cuDNN benchmark 开关。
 - ``build_param_groups``: 优化器权重衰减分组。
 - ``train_step``: 单步闭环（温度退火、AMP 前向、FP32 损失、NaNGuard、动态梯度裁剪、scaler 更新）。
@@ -17,15 +17,14 @@ from torch import Tensor, nn
 
 from fractal_curve_vit.core.constants import (
     GRAD_CLIP_BASE_LR,
+    GRAD_SCALER_BACKOFF_FACTOR,
+    GRAD_SCALER_GROWTH_INTERVAL,
+    GRAD_SCALER_INIT_SCALE,
     dynamic_grad_clip_norm,
     splitter_temperature,
 )
 from fractal_curve_vit.core.measure_auxiliary_loss import R12AuxLoss, soft_depth_distribution
 from fractal_curve_vit.utils.nan_guard import NaNGuard
-
-INIT_SCALE = 2048.0
-GROWTH_INTERVAL = 500
-BACKOFF_FACTOR = 0.5
 
 _NO_DECAY_SUBSTRINGS = (
     "cls_token",
@@ -40,13 +39,13 @@ def fractal_grad_scaler(
     enabled: bool = True,
     device: str | None = None,
 ) -> torch.amp.GradScaler | None:
-    """``init_scale=2048``，``growth_interval=500``，``backoff_factor=0.5``。"""
+    """使用 ``GRAD_SCALER_INIT_SCALE / GROWTH_INTERVAL / BACKOFF_FACTOR`` 构造 GradScaler。"""
     if not enabled:
         return None
     kwargs = {
-        "init_scale": INIT_SCALE,
-        "growth_interval": GROWTH_INTERVAL,
-        "backoff_factor": BACKOFF_FACTOR,
+        "init_scale": GRAD_SCALER_INIT_SCALE,
+        "growth_interval": GRAD_SCALER_GROWTH_INTERVAL,
+        "backoff_factor": GRAD_SCALER_BACKOFF_FACTOR,
         "enabled": True,
     }
     if device is None:
@@ -55,7 +54,7 @@ def fractal_grad_scaler(
 
 
 def configure_cuda() -> None:
-    """打开文档 §4.4 的三条 CUDA 开关。没有 CUDA 时不改全局状态。"""
+    """打开三条 CUDA 开关。没有 CUDA 时不改全局状态。"""
     if not torch.cuda.is_available():
         return
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -106,7 +105,7 @@ def train_step(
     current_lr: float = GRAD_CLIP_BASE_LR,
     base_lr: float = GRAD_CLIP_BASE_LR,
 ) -> dict[str, float | bool]:
-    """执行单次前反向训练步（FP32 计算 ``criterion`` 与 ``aux_loss``）。"""
+    """执行单次前反向训练步（FP32 计算 ``criterion`` 与 ``aux_loss``，零 host sync 探测）。"""
     temp = float(splitter_temperature(progress).item())
     splitter = getattr(model, "candidate_splitter", None)
     if splitter is not None and hasattr(splitter, "set_temperature"):
@@ -127,13 +126,18 @@ def train_step(
     task_loss = criterion(logits_fp32, targets)
 
     r12_term = task_loss.new_zeros(())
-    aux_out = getattr(stats, "auxiliary_outputs", None)
+    aux_out = stats.auxiliary_outputs
     if aux_loss is not None and isinstance(aux_out, dict):
         cand_scores = aux_out["candidate_scores"].to(dtype=torch.float32)
         soft_probs = aux_out["soft_probs"].to(dtype=torch.float32)
         parent_idx = aux_out["parent_idx"]
         child_idx = aux_out["child_idx"]
         cand_depths = aux_out["candidate_depths"]
+        active_min_level = aux_out["active_min_level"]
+        active_max_t = aux_out["active_max_level"]
+        cand_max_cap = aux_out["cand_max_capacity"]
+        active_cand_mask = aux_out["active_cand_mask"]
+        active_edge_mask = aux_out["active_edge_mask"]
         if cand_depths.ndim == 1:
             cand_depths = cand_depths.unsqueeze(0).expand(soft_probs.shape[0], -1)
         parent_scores = cand_scores[:, parent_idx]
@@ -141,10 +145,18 @@ def train_step(
         p_batch = soft_depth_distribution(
             soft_probs,
             cand_depths,
-            max_level=getattr(model, "cand_max_level", getattr(model, "max_level", 4)),
-            min_level=getattr(model, "cand_min_level", 0),
+            max_level=cand_max_cap,
+            min_level=active_min_level,
+            active_max_t=active_max_t,
+            active_cand_mask=active_cand_mask,
         )
-        r12_term = aux_loss(parent_scores, child_scores, p_batch)
+        r12_term = aux_loss(
+            parent_scores,
+            child_scores,
+            p_batch,
+            active_max_t=active_max_t,
+            edge_mask=active_edge_mask,
+        )
 
     total_loss = task_loss + r12_term
 
@@ -187,9 +199,6 @@ def train_step(
 
 
 __all__ = [
-    "BACKOFF_FACTOR",
-    "GROWTH_INTERVAL",
-    "INIT_SCALE",
     "build_param_groups",
     "configure_cuda",
     "fractal_grad_scaler",

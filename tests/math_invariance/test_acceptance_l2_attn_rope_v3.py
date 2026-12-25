@@ -14,6 +14,7 @@ import inspect
 import pytest
 import torch
 
+from fractal_curve_vit.core.contract import FractalViTConfig, derive_static_spec
 from fractal_curve_vit.core.levels_info import LevelsInfo
 from fractal_curve_vit.models.fractal_path import common_ancestor_depth, lca_attention_bias
 from fractal_curve_vit.models.fractal_rope import (
@@ -96,16 +97,16 @@ def test_cartesian_rope_preserves_input_dtype_and_modulus(dtype: torch.dtype) ->
 
 def test_direction_aware_rope_init_validates_divisibility() -> None:
     with pytest.raises(ValueError):
-        DirectionAwareSubspacedRoPE(dim=48, max_level=7)
+        DirectionAwareSubspacedRoPE(dim=48, level_capacity=7)
     with pytest.raises(ValueError):
-        DirectionAwareSubspacedRoPE(dim=16, max_level=0)
+        DirectionAwareSubspacedRoPE(dim=16, level_capacity=0)
     with pytest.raises(ValueError):
-        DirectionAwareSubspacedRoPE(dim=4, max_level=8)
+        DirectionAwareSubspacedRoPE(dim=4, level_capacity=8)
 
 
 def test_direction_aware_rope_autocast_fp32_rotation() -> None:
     torch.manual_seed(0)
-    rope = DirectionAwareSubspacedRoPE(dim=16, max_level=2).eval()
+    rope = DirectionAwareSubspacedRoPE(dim=16, level_capacity=2).eval()
     data = torch.tensor([[[1, 0, 1], [2, 1, 2]]], dtype=torch.long)
     lv = LevelsInfo(data, max_level=2)
     x = torch.randn(1, 2, 2, 16, dtype=torch.bfloat16)
@@ -120,7 +121,7 @@ def test_direction_aware_rope_diagnostics_hook_avoids_dynamic_bool_index() -> No
     assert "theta[nonzero_mask]" not in src
 
     torch.manual_seed(0)
-    rope = DirectionAwareSubspacedRoPE(dim=16, max_level=2).train()
+    rope = DirectionAwareSubspacedRoPE(dim=16, level_capacity=2).train()
     rope.enable_diagnostics(True)
     data = torch.tensor([[[1, 0, 1], [2, 1, 0]]], dtype=torch.long)
     lv = LevelsInfo(data, max_level=2)
@@ -135,12 +136,15 @@ def test_direction_aware_rope_diagnostics_hook_avoids_dynamic_bool_index() -> No
 
 def test_manifold_attention_bf16_with_lca_bias_and_bool_mask() -> None:
     torch.manual_seed(0)
-    attn = ManifoldNativeAttention(dim=16, heads=1, dim_head=16, max_level=2).to(torch.bfloat16)
+    spec = derive_static_spec(
+        FractalViTConfig(dim=32, heads=1, dim_head=32, num_classes=2, rope_mode="dual")
+    )
+    attn = ManifoldNativeAttention(dim=32, heads=1, dim_head=32, static_spec=spec).to(torch.bfloat16)
     attn.train()
-    x = torch.randn(1, 4, 16, dtype=torch.bfloat16, requires_grad=True)
-    data = torch.randint(0, 4, (1, 4, 3), dtype=torch.long)
+    x = torch.randn(1, 4, 32, dtype=torch.bfloat16, requires_grad=True)
+    data = torch.randint(0, 4, (1, 4, spec.level_capacity + 1), dtype=torch.long)
     data[..., -1] = torch.tensor([[0, 1, 2, -1]])
-    lv = LevelsInfo(data, max_level=2)
+    lv = LevelsInfo(data, max_level=spec.level_capacity)
     mask = attention_mask_from_depths(lv.depths)
     bias = lca_attention_bias(lv.paths, depths=lv.depths)  # float32
     out = attn(x, lv, mask, bias)
@@ -162,11 +166,14 @@ def test_attention_mask_from_depths_handles_empty_sequence() -> None:
 
 
 def test_manifold_attention_with_lca_and_mask_has_no_graph_break() -> None:
-    attn = ManifoldNativeAttention(dim=16, heads=1, dim_head=16, max_level=2).eval()
-    x = torch.randn(1, 4, 16)
-    data = torch.randint(0, 4, (1, 4, 3), dtype=torch.long)
+    spec = derive_static_spec(
+        FractalViTConfig(dim=32, heads=1, dim_head=32, num_classes=2, rope_mode="dual")
+    )
+    attn = ManifoldNativeAttention(dim=32, heads=1, dim_head=32, static_spec=spec).eval()
+    x = torch.randn(1, 4, 32)
+    data = torch.randint(0, 4, (1, 4, spec.level_capacity + 1), dtype=torch.long)
     data[..., -1] = torch.tensor([[0, 1, 2, -1]])
-    lv = LevelsInfo(data, max_level=2)
+    lv = LevelsInfo(data, max_level=spec.level_capacity)
     mask = attention_mask_from_depths(lv.depths)
     bias = lca_attention_bias(lv.paths, depths=lv.depths)
     breaks, graphs = _explain(attn, x, lv, mask, bias)

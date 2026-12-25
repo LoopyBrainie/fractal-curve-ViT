@@ -1,26 +1,40 @@
 """H1SS 的 Gumbel-STE。
 
+    masked_mean = sum(logits * valid_mask) / sum(valid_mask)
     g = -log(-log(uniform.clamp(min=EPS)))
-    noisy = logits * gamma + g          # hard=True 时不加 g
+    noisy = (logits - masked_mean) * gamma + g      # hard=True 时不加 g
+    noisy = where(valid_mask, noisy, ATTENTION_MASK_FILL)
     hard = top-k(noisy)
-    soft = softmax(noisy / max(tau, TEMPERATURE_MIN))
-    ste = (hard - soft).detach() + soft
-
-前向等于 hard，反向等于 soft。K 由调用方传入，不在这里写死。
+    soft = sigmoid((noisy - thresh) / max(tau, TEMPERATURE_MIN)) * valid_mask
+    ste = ((hard - soft).detach() + soft) * valid_mask
 """
 
 from __future__ import annotations
 
 import torch
+from torch import nn
 
 from fractal_curve_vit.core.constants import (
+    ATTENTION_MASK_FILL,
     EPS,
-    HMFT_K_HARD_GLOBAL_POOL,
+    K_MAX_HARD_LIMIT,
+    K_MIN_HARD_LIMIT,
     SPLITTER_TEMP_START,
     TEMPERATURE_MIN,
     clamp_temperature,
 )
-from torch import nn
+
+
+def _expand_valid_mask(
+    valid_mask: torch.Tensor | None,
+    logits: torch.Tensor,
+) -> torch.Tensor | None:
+    if valid_mask is None:
+        return None
+    mask = valid_mask.to(device=logits.device, dtype=torch.bool)
+    if mask.ndim < logits.ndim:
+        mask = mask.view(*((1,) * (logits.ndim - mask.ndim)), *mask.shape)
+    return mask.expand_as(logits)
 
 
 def _gumbel_ste_with_probs(
@@ -30,14 +44,18 @@ def _gumbel_ste_with_probs(
     gamma: float | torch.Tensor = 1.0,
     uniform: torch.Tensor | None = None,
     hard: bool = False,
+    valid_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """零均值中心化 + 中点阈值 Sigmoid STE，返回 ``(mask_ste, selected, soft_probs)``。
+    """零均值中心化（支持 masked mean）+ 中点阈值 Sigmoid STE。"""
+    mask = _expand_valid_mask(valid_mask, logits)
+    if mask is None:
+        centered = logits - logits.mean(dim=-1, keepdim=True)
+    else:
+        mask_f = mask.to(dtype=logits.dtype)
+        denom = mask_f.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        masked_mean = (logits * mask_f).sum(dim=-1, keepdim=True) / denom
+        centered = (logits - masked_mean) * mask_f
 
-    - 零均值中心化 ``z0 = logits - mean(logits)`` 消除常数平移导致的无界偏置漂移；
-    - 中点阈值 ``t = 0.5 * (z_(K) + z_(K+1)).detach()`` 避免边界 token 承受 O(K) 梯度尖峰；
-    - ``k >= N_cand`` 时全选并跳过 ``topk(k + 1)`` 越界调用。
-    """
-    centered = logits - logits.mean(dim=-1, keepdim=True)
     scaled = centered * gamma
     if hard:
         noisy = scaled
@@ -46,6 +64,9 @@ def _gumbel_ste_with_probs(
         gumbel = -torch.log(-torch.log(noise_source.clamp(min=EPS, max=1.0 - EPS)))
         noisy = scaled + gumbel
 
+    if mask is not None:
+        noisy = torch.where(mask, noisy, torch.full_like(noisy, ATTENTION_MASK_FILL))
+
     n_cand = noisy.shape[-1]
     k_eff = min(k, n_cand)
     if k_eff >= n_cand:
@@ -53,19 +74,32 @@ def _gumbel_ste_with_probs(
             torch.arange(n_cand, device=logits.device, dtype=torch.long)
             .expand(*noisy.shape[:-1], n_cand)
         )
-        soft = torch.ones_like(noisy)
-        mask_ste = torch.ones_like(noisy)
+        ones = torch.ones_like(noisy)
+        if mask is not None:
+            valid_f = mask.to(dtype=noisy.dtype)
+            soft = ones * valid_f
+            mask_ste = ones * valid_f
+        else:
+            soft = ones
+            mask_ste = ones
         return mask_ste, selected, soft
 
     top_vals, top_idx = noisy.topk(k_eff + 1, dim=-1)
     selected = top_idx[..., :k_eff]
     thresh = 0.5 * (top_vals[..., k_eff - 1 : k_eff] + top_vals[..., k_eff : k_eff + 1]).detach()
-    temperature = torch.as_tensor(tau, device=logits.device, dtype=logits.dtype).clamp(
+    temperature = torch.as_tensor(tau, device=logits.device, dtype=torch.float32).clamp(
         min=TEMPERATURE_MIN
     )
-    soft = torch.sigmoid((noisy - thresh) / temperature)
+    soft = torch.sigmoid((noisy.to(dtype=torch.float32) - thresh.to(dtype=torch.float32)) / temperature)
+    soft = soft.to(dtype=logits.dtype)
     hard_mask = torch.zeros_like(logits).scatter_(-1, selected, 1.0)
-    mask_ste = (hard_mask - soft).detach() + soft
+    if mask is not None:
+        valid_f = mask.to(dtype=logits.dtype)
+        soft = soft * valid_f
+        hard_mask = hard_mask * valid_f
+        mask_ste = ((hard_mask - soft).detach() + soft) * valid_f
+    else:
+        mask_ste = (hard_mask - soft).detach() + soft
     return mask_ste, selected, soft
 
 
@@ -76,10 +110,17 @@ def gumbel_ste(
     gamma: float | torch.Tensor = 1.0,
     uniform: torch.Tensor | None = None,
     hard: bool = False,
+    valid_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """返回直通估计的选择掩码，形状与 ``logits`` 相同。"""
     mask_ste, _, _ = _gumbel_ste_with_probs(
-        logits, k=k, tau=tau, gamma=gamma, uniform=uniform, hard=hard
+        logits,
+        k=k,
+        tau=tau,
+        gamma=gamma,
+        uniform=uniform,
+        hard=hard,
+        valid_mask=valid_mask,
     )
     return mask_ste
 
@@ -91,14 +132,19 @@ def _gumbel_ste_with_indices(
     gamma: float | torch.Tensor = 1.0,
     uniform: torch.Tensor | None = None,
     hard: bool = False,
+    valid_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """返回 ``(mask_ste, selected_indices)``，纯张量无 host 同步。"""
     mask_ste, selected, _ = _gumbel_ste_with_probs(
-        logits, k=k, tau=tau, gamma=gamma, uniform=uniform, hard=hard
+        logits,
+        k=k,
+        tau=tau,
+        gamma=gamma,
+        uniform=uniform,
+        hard=hard,
+        valid_mask=valid_mask,
     )
     return mask_ste, selected
-
-
 
 
 class HilbertScoreSmoother(nn.Module):
@@ -131,17 +177,19 @@ class HilbertScoreSmoother(nn.Module):
 
 
 class HilbertOptimalSplitter(nn.Module):
-    """Hilbert 平滑之后做零均值中心化中点 Sigmoid STE。K 默认取全局常量。"""
+    """Hilbert 平滑之后做零均值中心化中点 Sigmoid STE。``k`` 为必填且受 T3 硬边界约束。"""
 
     def __init__(
         self,
-        k: int | None = None,
+        k: int,
         temperature: float = SPLITTER_TEMP_START,
     ) -> None:
         super().__init__()
-        resolved_k = HMFT_K_HARD_GLOBAL_POOL if k is None else int(k)
-        if resolved_k < 1:
-            raise ValueError(f"k must be positive, got {resolved_k}")
+        resolved_k = int(k)
+        if not (K_MIN_HARD_LIMIT <= resolved_k <= K_MAX_HARD_LIMIT):
+            raise ValueError(
+                f"k must be in [{K_MIN_HARD_LIMIT}, {K_MAX_HARD_LIMIT}], got {resolved_k}"
+            )
         self.k = resolved_k
         self.temperature = clamp_temperature(float(temperature))
         self.smoother = HilbertScoreSmoother()
@@ -153,6 +201,7 @@ class HilbertOptimalSplitter(nn.Module):
         hard: bool | None = None,
         uniform: torch.Tensor | None = None,
         hilbert_order: torch.Tensor | None = None,
+        valid_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """返回 ``(mask_ste, selected, soft_probs)``，``hard=None`` 时自动跟随训练态。"""
         smoothed = self.smoother(scores, hilbert_order)
@@ -164,6 +213,7 @@ class HilbertOptimalSplitter(nn.Module):
             gamma=self.logit_scale.exp(),
             uniform=uniform,
             hard=use_hard,
+            valid_mask=valid_mask,
         )
 
     def select_topk_ste(
@@ -172,6 +222,7 @@ class HilbertOptimalSplitter(nn.Module):
         hard: bool | None = None,
         uniform: torch.Tensor | None = None,
         hilbert_order: torch.Tensor | None = None,
+        valid_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Hilbert 平滑 + 中点 Sigmoid STE，同时返回 ``(mask_ste, topk_indices)``。"""
         mask_ste, selected, _ = self.select_topk_ste_with_probs(
@@ -179,6 +230,7 @@ class HilbertOptimalSplitter(nn.Module):
             hard=hard,
             uniform=uniform,
             hilbert_order=hilbert_order,
+            valid_mask=valid_mask,
         )
         return mask_ste, selected
 
@@ -188,12 +240,14 @@ class HilbertOptimalSplitter(nn.Module):
         hard: bool | None = None,
         uniform: torch.Tensor | None = None,
         hilbert_order: torch.Tensor | None = None,
+        valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         mask, _ = self.select_topk_ste(
             scores,
             hard=hard,
             uniform=uniform,
             hilbert_order=hilbert_order,
+            valid_mask=valid_mask,
         )
         return mask
 
@@ -214,9 +268,12 @@ def selected_indices(
     hard: bool = True,
     uniform: torch.Tensor | None = None,
     hilbert_order: torch.Tensor | None = None,
+    valid_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """硬选择下，返回分数最高的 K 个位置。K 来自 splitter，不在这里写死。"""
-    mask = splitter(scores, hard=hard, uniform=uniform, hilbert_order=hilbert_order)
+    """硬选择下，返回分数最高的 K 个位置。"""
+    mask = splitter(
+        scores, hard=hard, uniform=uniform, hilbert_order=hilbert_order, valid_mask=valid_mask
+    )
     return torch.nonzero(mask == 1, as_tuple=False).flatten()
 
 

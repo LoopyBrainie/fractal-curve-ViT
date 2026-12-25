@@ -12,19 +12,21 @@ from __future__ import annotations
 
 import torch
 
+from fractal_curve_vit.core.contract import FractalViTConfig
 from fractal_curve_vit.models.fractal_vit import FractalCurveViT
 
 
 def _model(*, enable_nan_grad_hooks: bool = True) -> FractalCurveViT:
     torch.manual_seed(0)
     return FractalCurveViT(
-        dim=16,
-        heads=1,
-        dim_head=16,
-        num_classes=2,
-        depth=1,
-        max_level=2,
-        enable_nan_grad_hooks=enable_nan_grad_hooks,
+        FractalViTConfig(
+            dim=32,
+            heads=1,
+            dim_head=32,
+            num_classes=2,
+            depth=1,
+            enable_nan_grad_hooks=enable_nan_grad_hooks,
+        )
     )
 
 

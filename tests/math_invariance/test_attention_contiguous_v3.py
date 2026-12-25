@@ -1,9 +1,4 @@
-"""QKV 在维度重排后必须连续。
-
-文档 §3.6 把 ``permute(2, 0, 3, 1, 4).contiguous()`` 标成正确做法。
-重排后的步长不再按内存顺序，直接送给 SDPA 会走慢路径。
-连续化不改变数值，只改变内存布局。
-"""
+"""QKV 在维度重排后必须连续。"""
 
 from __future__ import annotations
 
@@ -11,14 +6,21 @@ import inspect
 
 import torch
 
+from fractal_curve_vit.core.contract import FractalViTConfig, derive_static_spec
 from fractal_curve_vit.models.manifold_attention import ManifoldNativeAttention
+
+
+def _spec():
+    return derive_static_spec(
+        FractalViTConfig(dim=32, heads=2, dim_head=32, num_classes=2, depth=1)
+    )
 
 
 def test_permuted_qkv_is_contiguous_before_sdpa() -> None:
     torch.manual_seed(0)
-    module = ManifoldNativeAttention(dim=16, heads=2, dim_head=16, max_level=2)
+    module = ManifoldNativeAttention(dim=32, heads=2, dim_head=32, static_spec=_spec())
     module.eval()
-    x = torch.randn(2, 4, 16)
+    x = torch.randn(2, 4, 32)
     seen = {}
     real = torch.nn.functional.scaled_dot_product_attention
 
@@ -38,7 +40,7 @@ def test_permuted_qkv_is_contiguous_before_sdpa() -> None:
     for name in ("query", "key", "value"):
         tensor = seen[name]
         assert tensor.is_contiguous(), f"{name} is not contiguous after permute"
-        assert tensor.shape == (2, 2, 4, 16)
+        assert tensor.shape == (2, 2, 4, 32)
 
     source = inspect.getsource(ManifoldNativeAttention.forward)
     assert ".contiguous()" in source
@@ -46,12 +48,12 @@ def test_permuted_qkv_is_contiguous_before_sdpa() -> None:
 
 def test_contiguous_layout_does_not_change_values() -> None:
     torch.manual_seed(1)
-    module = ManifoldNativeAttention(dim=16, heads=2, dim_head=16, max_level=2)
+    module = ManifoldNativeAttention(dim=32, heads=2, dim_head=32, static_spec=_spec())
     module.eval()
-    x = torch.randn(2, 4, 16)
+    x = torch.randn(2, 4, 32)
     with torch.no_grad():
         got = module(x)
-        qkv = module.qkv(x).reshape(2, 4, 3, 2, 16)
+        qkv = module.qkv(x).reshape(2, 4, 3, 2, 32)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).contiguous().unbind(0)
         expected = module.proj(
             torch.nn.functional.scaled_dot_product_attention(

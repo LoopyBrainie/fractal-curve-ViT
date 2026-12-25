@@ -14,9 +14,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from fractal_curve_vit.core.constants import DEPTH0_THRESHOLD
 from fractal_curve_vit.utils.lazy_diagnostics import LazyDiagnostics
-
-DEPTH0_THRESHOLD = 0.20
 
 
 @dataclass
@@ -93,6 +92,5 @@ class CLSAttentionTracker(nn.Module):
 __all__ = [
     "CLSAttentionTracker",
     "CLSDepthAttentionResult",
-    "DEPTH0_THRESHOLD",
     "compute_cls_depth_attention",
 ]

@@ -19,17 +19,15 @@ from fractal_curve_vit.core.constants import compute_max_level
 def test_documented_examples_with_final_ceil() -> None:
     assert compute_max_level((64, 64), 4) == 4
     assert compute_max_level((224, 224), 4) == 6  # ceil(log2(56))，非 floor 的 5
-    assert compute_max_level((512, 512), 4) == 7
-
-
-def test_rectangular_uses_short_side() -> None:
+    assert compute_max_level((512, 512), 4, max_level_limit=8) == 7
+    assert compute_max_level((512, 512), 4) == 6  # 默认上限 MAX_LEVEL_CAPACITY = 6
     assert compute_max_level((112, 896), 4) == compute_max_level((112, 112), 4)
     assert compute_max_level((112, 896), 4) == math.ceil(math.log2(112 / 4))
 
 
 def test_hard_limit_clamps() -> None:
     assert compute_max_level((64, 64), 4, max_level_limit=3) == 3
-    assert compute_max_level((512, 512), 4) == 7  # 默认 limit=8 不触发
+    assert compute_max_level((512, 512), 4, max_level_limit=8) == 7  # 显式 limit=8 不触发
 
 
 def test_small_image_returns_zero() -> None:

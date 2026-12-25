@@ -8,19 +8,23 @@ from __future__ import annotations
 
 import torch
 
+from fractal_curve_vit.core.contract import FractalViTConfig, derive_static_spec
 from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
 
 
 def test_interpolated_pool_follows_fpn_level() -> None:
-    embed = HilbertNativePatchEmbed(
+    cfg = FractalViTConfig(
         channels=3,
         dim=4,
+        heads=1,
+        dim_head=4,
+        num_classes=2,
         base_patch_size=4,
-        max_level=6,
         conv_layers=3,
         use_batch_norm=False,
-        use_interpolated_pooling=True,
+        rope_mode="none",
     )
+    embed = HilbertNativePatchEmbed(cfg, derive_static_spec(cfg))
     pyramid = [
         torch.full((1, 1, 8, 8), 1.0),  # FPN_0 (finest)
         torch.full((1, 1, 4, 4), 2.0),  # FPN_1

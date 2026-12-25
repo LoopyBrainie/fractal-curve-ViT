@@ -1,11 +1,4 @@
-"""注意力主路径使用 SDPA，数学仍是文档里的缩放点积。
-
-文档 §1.5 的分数是 ``(q k^T) / sqrt(d_head)``，布尔屏蔽位置填 ``-1e4``。
-§4.2.1 和 P0 要求这个乘积由 ``scaled_dot_product_attention`` 计算，
-不再显式保存 ``[B, H, N, N]``。
-
-参照实现自己做矩阵乘和 softmax，不调用被测模块的内部辅助函数。
-"""
+"""注意力主路径使用 SDPA，布尔屏蔽位置填 ``ATTENTION_MASK_FILL``（源自 ``core/constants.py``）。"""
 
 from __future__ import annotations
 
@@ -14,16 +7,15 @@ import inspect
 import torch
 import torch.nn.functional as F
 
-from fractal_curve_vit.models.manifold_attention import (
-    ATTENTION_MASK_FILL,
-    ManifoldNativeAttention,
-)
+from fractal_curve_vit.core.constants import ATTENTION_MASK_FILL
+from fractal_curve_vit.core.contract import FractalViTConfig, derive_static_spec
+from fractal_curve_vit.models.manifold_attention import ManifoldNativeAttention
 
 
-class _Levels:
-    def __init__(self, paths: torch.Tensor, depths: torch.Tensor) -> None:
-        self.paths = paths
-        self.depths = depths
+def _spec(dim: int = 32, heads: int = 1, dim_head: int = 32):
+    return derive_static_spec(
+        FractalViTConfig(dim=dim, heads=heads, dim_head=dim_head, num_classes=2, depth=1)
+    )
 
 
 def _manual_sdpa(
@@ -47,9 +39,9 @@ def _projected(module: ManifoldNativeAttention, x: torch.Tensor):
 
 def test_sdpa_matches_scaled_dot_product_without_materializing_scores() -> None:
     torch.manual_seed(0)
-    module = ManifoldNativeAttention(dim=16, heads=2, dim_head=16, max_level=2)
+    module = ManifoldNativeAttention(dim=32, heads=2, dim_head=32, static_spec=_spec(32, 2, 32))
     module.eval()
-    x = torch.randn(2, 5, 16)
+    x = torch.randn(2, 5, 32)
     with torch.no_grad():
         got = module(x)
         query, key, value = _projected(module, x)
@@ -67,9 +59,9 @@ def test_sdpa_matches_scaled_dot_product_without_materializing_scores() -> None:
 
 def test_bool_mask_reaches_sdpa_as_documented_fill() -> None:
     torch.manual_seed(1)
-    module = ManifoldNativeAttention(dim=16, heads=1, dim_head=16, max_level=2)
+    module = ManifoldNativeAttention(dim=32, heads=1, dim_head=32, static_spec=_spec())
     module.eval()
-    x = torch.randn(1, 3, 16)
+    x = torch.randn(1, 3, 32)
     mask = torch.tensor([[[[True, False, True]]]])
     fill = torch.zeros(1, 1, 1, 3)
     fill = fill.masked_fill(~mask, ATTENTION_MASK_FILL)
@@ -87,9 +79,9 @@ def test_bool_mask_reaches_sdpa_as_documented_fill() -> None:
 
 def test_float_bias_and_bool_mask_compose_before_sdpa() -> None:
     torch.manual_seed(2)
-    module = ManifoldNativeAttention(dim=16, heads=1, dim_head=16, max_level=2)
+    module = ManifoldNativeAttention(dim=32, heads=1, dim_head=32, static_spec=_spec())
     module.eval()
-    x = torch.randn(1, 2, 16)
+    x = torch.randn(1, 2, 32)
     bias = torch.tensor([[[[0.0, 4.0], [-3.0, 0.0]]]])
     mask = torch.tensor([[[[True, False]]]])
     fill = torch.zeros(1, 1, 1, 2).masked_fill(~mask, ATTENTION_MASK_FILL)
@@ -105,9 +97,9 @@ def test_float_bias_and_bool_mask_compose_before_sdpa() -> None:
 
 
 def test_all_blocked_row_stays_finite_under_sdpa() -> None:
-    module = ManifoldNativeAttention(dim=16, heads=1, dim_head=16, max_level=2)
+    module = ManifoldNativeAttention(dim=32, heads=1, dim_head=32, static_spec=_spec())
     module.eval()
-    x = torch.randn(1, 2, 16)
+    x = torch.randn(1, 2, 32)
     mask = torch.zeros(1, 1, 1, 2, dtype=torch.bool)
     with torch.no_grad():
         got = module(x, attention_mask=mask)

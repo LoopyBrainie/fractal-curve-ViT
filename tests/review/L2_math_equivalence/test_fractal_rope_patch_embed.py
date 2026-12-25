@@ -69,7 +69,7 @@ def num_tokens() -> int:
 def rope(dim: int, max_level: int) -> DirectionAwareSubspacedRoPE:
     """拓扑场维度 = 3 * dim // 4 = 192, max_level = 8."""
     topo_dim = dim * 3 // 4
-    return DirectionAwareSubspacedRoPE(dim=topo_dim, max_level=max_level)
+    return DirectionAwareSubspacedRoPE(dim=topo_dim, level_capacity=max_level)
 
 
 @pytest.fixture
@@ -81,7 +81,7 @@ def sample_inputs(
 ):
     """标准测试输入：x + paths + depths."""
     topo_dim = rope.dim
-    L = rope.max_level
+    L = rope.level_capacity
 
     torch.manual_seed(42)
     x = torch.randn(batch_size, num_heads, num_tokens, topo_dim)
@@ -174,7 +174,7 @@ def test_rotation_einsum_matches_double_loop(
 
         # 2) 参考实现（双重 Python 循环，模拟旧仓库 fractal_rope.py:446-463）
         B, H, N, D = x.shape
-        L = rope.max_level
+        L = rope.level_capacity
         D_s = rope.dim_per_subspace
 
         paths = levels_info.paths
@@ -329,12 +329,12 @@ def test_hilbert_topology_lut_no_lru_cache() -> None:
 
 def test_subspace_dim_must_be_even() -> None:
     """dim_per_subspace 必须为偶数，否则构造失败（C4 不变量）。"""
-    # dim 偶数但 dim//max_level 奇数，才能触发 C4 子空间检查而非 dim 偶数检查。
-    with pytest.raises(ValueError, match="dim_per_subspace.*must be even"):
-        DirectionAwareSubspacedRoPE(dim=8, max_level=8)
+    # dim 偶数但 dim//level_capacity 奇数，触发 C4 整除检查。
+    with pytest.raises(ValueError, match="C4 violation"):
+        DirectionAwareSubspacedRoPE(dim=8, level_capacity=8)
 
 
 def test_total_dim_must_be_even() -> None:
     """总 dim 必须为偶数。"""
     with pytest.raises(ValueError, match="dim must be even"):
-        DirectionAwareSubspacedRoPE(dim=255, max_level=5)
+        DirectionAwareSubspacedRoPE(dim=255, level_capacity=5)

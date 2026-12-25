@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import torch
 
+from fractal_curve_vit.core.contract import FractalViTConfig, derive_static_spec
 from fractal_curve_vit.models.fractal_path import quadrant_paths_from_regions
 from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
 
@@ -26,14 +27,18 @@ class _Token:
 
 
 def test_levels_follow_region_centers_not_caller_rows() -> None:
-    embed = HilbertNativePatchEmbed(
+    cfg = FractalViTConfig(
         channels=3,
         dim=8,
+        heads=1,
+        dim_head=8,
+        num_classes=2,
         base_patch_size=4,
-        max_level=3,
         conv_layers=1,
         use_batch_norm=False,
+        rope_mode="none",
     )
+    embed = HilbertNativePatchEmbed(cfg, derive_static_spec(cfg))
     images = torch.zeros(1, 3, 8, 8)
     boxes = [(0, 0, 1, 1), (6, 6, 7, 7)]
     splits = [
@@ -43,13 +48,14 @@ def test_levels_follow_region_centers_not_caller_rows() -> None:
         )
     ]
     output = embed(images, splits)
+    cap = embed.level_capacity
     expected = quadrant_paths_from_regions(
         torch.tensor(boxes, dtype=torch.long),
         image_size=8,
-        max_level=3,
+        max_level=cap,
     )
-    paths = output.levels_info[0, 1:, :3]
+    paths = output.levels_info[0, 1:, :cap]
     depths = output.levels_info[0, 1:, -1]
     assert torch.equal(paths, expected)
-    assert torch.equal(depths, torch.tensor([2, 3]))
-    assert torch.all(output.levels_info[0, 0, :3] == -1)
+    assert torch.equal(depths, torch.tensor([2, 5]))
+    assert torch.all(output.levels_info[0, 0, :cap] == -1)

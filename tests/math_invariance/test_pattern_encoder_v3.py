@@ -33,7 +33,7 @@ def test_default_windows_and_depthwise_groups() -> None:
 
 def test_identity_branch_is_invariant_to_order() -> None:
     torch.manual_seed(0)
-    encoder = HilbertPatternEncoder(dim=4, window_sizes=(3,), out_dim=4, dropout=0.0)
+    encoder = HilbertPatternEncoder(dim=4, window_sizes=(3,), dropout=0.0)
     encoder.eval()
     with torch.no_grad():
         depthwise, pointwise = encoder.convs[0]
@@ -55,7 +55,7 @@ def test_identity_branch_is_invariant_to_order() -> None:
 
 
 def test_scale_multiplies_fused_output() -> None:
-    encoder = HilbertPatternEncoder(dim=4, window_sizes=(3,), out_dim=4)
+    encoder = HilbertPatternEncoder(dim=4, window_sizes=(3,))
     encoder.eval()
     tokens = torch.randn(1, 4, 4)
     order = torch.arange(4)

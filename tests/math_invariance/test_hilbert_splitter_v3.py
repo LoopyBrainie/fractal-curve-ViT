@@ -45,13 +45,12 @@ def test_conv_runs_in_hilbert_order_not_raster_order() -> None:
 
 def test_splitter_k_comes_from_constant_and_selects_that_many() -> None:
     assert HMFT_K_HARD_GLOBAL_POOL == 8
-    splitter = HilbertOptimalSplitter()
+    splitter = HilbertOptimalSplitter(k=HMFT_K_HARD_GLOBAL_POOL)
     assert splitter.k == HMFT_K_HARD_GLOBAL_POOL
     source = Path(
         "/home/brra1n0/myProject/fractal-curve-ViT/src/fractal_curve_vit/models/hilbert_splitter.py"
     ).read_text()
     assert "K = 8" not in source
-    assert "HMFT_K_HARD_GLOBAL_POOL" in source
     scores = torch.arange(10, dtype=torch.float32).unsqueeze(0)
     mask = splitter(scores, hard=True)
     assert int(mask.sum()) == HMFT_K_HARD_GLOBAL_POOL
@@ -59,7 +58,7 @@ def test_splitter_k_comes_from_constant_and_selects_that_many() -> None:
 
 
 def test_logit_scale_starts_at_one() -> None:
-    splitter = HilbertOptimalSplitter()
+    splitter = HilbertOptimalSplitter(k=HMFT_K_HARD_GLOBAL_POOL)
     torch.testing.assert_close(splitter.logit_scale.exp(), torch.ones(()), atol=1e-6, rtol=1e-6)
 
 

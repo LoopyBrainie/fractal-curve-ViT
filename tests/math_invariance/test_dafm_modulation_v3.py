@@ -71,18 +71,23 @@ def _make_split_results(depths_per_sample: List[List[int]]) -> List[_SplitResult
 
 
 def _make_embed(dim: int = 16, max_level: int = 3, use_dynamic_weight: bool = True):
+    from fractal_curve_vit.core.contract import FractalViTConfig, derive_static_spec
     from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
 
     torch.manual_seed(42)
-    embed = HilbertNativePatchEmbed(
+    cfg = FractalViTConfig(
         channels=3,
         dim=dim,
+        heads=1,
+        dim_head=dim,
+        num_classes=2,
         base_patch_size=4,
-        max_level=max_level,
         conv_layers=2,
         use_batch_norm=False,
         use_dynamic_weight=use_dynamic_weight,
+        rope_mode="none",
     )
+    embed = HilbertNativePatchEmbed(cfg, derive_static_spec(cfg))
     embed.eval()
     return embed
 
@@ -111,7 +116,7 @@ def _reference_modulation(embed, pooled, depths):
 
 def test_gamma_beta_are_onehot_linear_rows():
     embed = _make_embed(dim=16, max_level=3)
-    dim, max_level = embed.dim, embed.max_level
+    dim, max_level = embed.dim, embed.level_capacity
 
     zeros = torch.zeros(max_level + 1, dim)
     ones = torch.ones(max_level + 1, dim)

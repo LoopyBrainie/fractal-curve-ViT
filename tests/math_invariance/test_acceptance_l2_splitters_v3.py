@@ -21,10 +21,7 @@ import torch
 
 from fractal_curve_vit.core.constants import HMFT_K_HARD_GLOBAL_POOL, LOGIT_CLAMP_BOUND
 from fractal_curve_vit.models.alpha_modulator import AlphaModulator
-from fractal_curve_vit.models.hilbert_entmax import (
-    LOGIT_BOUND,
-    HilbertOrderedEntmaxSplitter,
-)
+from fractal_curve_vit.models.hilbert_entmax import HilbertOrderedEntmaxSplitter
 from fractal_curve_vit.models.hilbert_splitter import HilbertOptimalSplitter, gumbel_ste
 from fractal_curve_vit.models.pattern_encoder import HilbertPatternEncoder
 from fractal_curve_vit.models.swiglu import SwiGLUFFN
@@ -37,7 +34,7 @@ def _explain(fn, *args) -> tuple[int, int]:
 
 
 def test_h1ss_eval_mode_is_deterministic_even_when_hard_false() -> None:
-    splitter = HilbertOptimalSplitter().eval()
+    splitter = HilbertOptimalSplitter(k=HMFT_K_HARD_GLOBAL_POOL).eval()
     scores = torch.zeros(1, 16)
     first = splitter(scores, hard=False)
     second = splitter(scores, hard=False)
@@ -64,15 +61,16 @@ def test_gumbel_ste_clamps_upper_boundary_one() -> None:
 
 
 def test_h1ss_select_topk_ste_zero_sync_and_differentiable() -> None:
-    splitter = HilbertOptimalSplitter().train()
+    splitter = HilbertOptimalSplitter(k=HMFT_K_HARD_GLOBAL_POOL).train()
     assert hasattr(splitter, "select_topk_ste")
-    scores = torch.randn(2, 12, requires_grad=True)
-    order = torch.arange(12).expand(2, -1)
+    n_cand = max(12, HMFT_K_HARD_GLOBAL_POOL)
+    scores = torch.randn(2, n_cand, requires_grad=True)
+    order = torch.arange(n_cand).expand(2, -1)
     mask_ste, indices = splitter.select_topk_ste(scores, hard=True, hilbert_order=order)
-    assert mask_ste.shape == (2, 12)
+    assert mask_ste.shape == (2, n_cand)
     assert indices.shape == (2, HMFT_K_HARD_GLOBAL_POOL)
     assert torch.all(mask_ste.gather(-1, indices) == 1.0)
-    (mask_ste * torch.arange(12, dtype=torch.float32)).sum().backward()
+    (mask_ste * torch.arange(n_cand, dtype=torch.float32)).sum().backward()
     assert scores.grad is not None and torch.isfinite(scores.grad).all()
     assert splitter.smoother.conv.weight.grad is not None
     assert torch.isfinite(splitter.smoother.conv.weight.grad).all()
@@ -90,9 +88,10 @@ def test_h1ss_select_topk_ste_zero_sync_and_differentiable() -> None:
 
 
 def test_entmax_logit_bound_uses_constants_ssot() -> None:
-    assert LOGIT_BOUND == LOGIT_CLAMP_BOUND
     import fractal_curve_vit.models.hilbert_entmax as entmax_mod
 
+    assert not hasattr(entmax_mod, "LOGIT_BOUND")
+    assert entmax_mod.LOGIT_CLAMP_BOUND == LOGIT_CLAMP_BOUND
     src = inspect.getsource(entmax_mod)
     assert "LOGIT_CLAMP_BOUND" in src
 
@@ -132,7 +131,7 @@ def test_pattern_encoder_swiglu_alpha_bf16_and_no_graph_break() -> None:
     b1, g1 = _explain(enc.eval(), tokens.detach(), order)
     assert b1 == 0 and g1 >= 1
 
-    ffn = SwiGLUFFN(dim=16, hidden_dim=32).to(torch.bfloat16)
+    ffn = SwiGLUFFN(dim=16, hidden_dim=64).to(torch.bfloat16)
     x = torch.randn(2, 8, 16, dtype=torch.bfloat16, requires_grad=True)
     y = ffn(x)
     assert y.dtype == torch.bfloat16
@@ -143,6 +142,6 @@ def test_pattern_encoder_swiglu_alpha_bf16_and_no_graph_break() -> None:
     assert b2 == 0 and g2 >= 1
 
     mod = AlphaModulator()
-    assert "alpha>0 浅层缩小、深层放大" in (inspect.getdoc(__import__("fractal_curve_vit.models.alpha_modulator", fromlist=["*"])) or "")
+    assert "alpha_bounded = 2·tanh(alpha_raw/2)" in (inspect.getdoc(__import__("fractal_curve_vit.models.alpha_modulator", fromlist=["*"])) or "")
     b3, g3 = _explain(mod.eval(), torch.tensor([0.5, 1.5]), 2.0)
     assert b3 == 0 and g3 >= 1

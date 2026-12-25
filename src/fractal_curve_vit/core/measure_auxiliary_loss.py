@@ -7,7 +7,7 @@
     L_R12  = λ_tree·L_tree + λ_skew·L_skew
 
 采用固定正超参权重（默认 0.10 / 0.10），避免无约束参数对非负损失单调跌向负值。
-活跃区间先验与可微 ``soft_depth_distribution`` 仅在 ``[min_level, max_level]`` 上归一化。
+支持固定满容量分桶 + 零维 ``active_max_t`` 纯张量掩码归一化（零 ``.item()``、零动态形状）。
 """
 
 from __future__ import annotations
@@ -28,17 +28,22 @@ def balanced_prior(
     min_level: int = 0,
     prior_type: PriorType = "uniform",
     device: torch.device | None = None,
+    active_max_t: Tensor | None = None,
 ) -> Tensor:
-    """在活跃区间 ``[min_level, max_level]`` 上构造归一化先验。"""
+    """在静态桶 ``[min_level, max_level]`` 上构造归一化先验；可选按 ``active_max_t`` 掩码重归一化。"""
     if min_level < 0 or max_level < min_level:
         raise ValueError(f"Expected 0 <= min_level <= max_level, got [{min_level}, {max_level}]")
     if prior_type not in {"geometric", "uniform"}:
         raise ValueError(f"prior_type must be 'geometric' or 'uniform', got {prior_type!r}")
     depths = torch.arange(min_level, max_level + 1, dtype=torch.float32, device=device)
     if prior_type == "uniform":
-        return torch.full_like(depths, 1.0 / depths.numel())
-    raw = torch.exp2(-2.0 * depths)
-    return raw / raw.sum()
+        raw = torch.ones_like(depths)
+    else:
+        raw = torch.exp2(-2.0 * depths)
+    if active_max_t is not None:
+        max_t = active_max_t.to(device=depths.device, dtype=torch.float32)
+        raw = raw * (depths <= max_t).to(dtype=torch.float32)
+    return raw / raw.sum().clamp(min=EPS)
 
 
 def batch_depth_distribution(depths: Tensor, max_level: int) -> Tensor:
@@ -58,8 +63,10 @@ def soft_depth_distribution(
     depths: Tensor,
     max_level: int,
     min_level: int = 0,
+    active_max_t: Tensor | None = None,
+    active_cand_mask: Tensor | None = None,
 ) -> Tensor:
-    """``P_soft(d)``：活跃区间 ``[min_level, max_level]`` 上的可微软深度分布。"""
+    """``P_soft(d)``：静态满容量桶 ``[min_level, max_level]`` 上的可微软深度分布。"""
     if min_level < 0 or max_level < min_level:
         raise ValueError(f"Expected 0 <= min_level <= max_level, got [{min_level}, {max_level}]")
     if soft_probs.shape != depths.shape:
@@ -67,6 +74,13 @@ def soft_depth_distribution(
             f"soft_probs and depths must share a shape, got {tuple(soft_probs.shape)} and {tuple(depths.shape)}"
         )
     valid = (depths >= min_level) & (depths <= max_level)
+    if active_max_t is not None:
+        valid = valid & (depths <= active_max_t.to(device=depths.device, dtype=depths.dtype))
+    if active_cand_mask is not None:
+        mask = active_cand_mask.to(device=depths.device, dtype=torch.bool)
+        if mask.ndim == 1 and depths.ndim == 2:
+            mask = mask.unsqueeze(0)
+        valid = valid & mask
     num_bins = max_level - min_level + 1
     index = (depths - min_level).clamp(0, num_bins - 1).to(dtype=torch.long)
     bins = F.one_hot(index, num_classes=num_bins).to(dtype=torch.float32)
@@ -113,26 +127,46 @@ class R12AuxLoss(nn.Module):
         """只读兼容属性，返回固定正权重 ``λ_skew``。"""
         return self._lambda_skew
 
-    def compute_l_tree(self, parent_logits: Tensor, child_logits: Tensor) -> Tensor:
-        """A4 squared hinge（FP32）：子超过父才惩罚，``mean(max(0, child − parent)²)``。"""
-        violation = torch.relu(child_logits.to(dtype=torch.float32) - parent_logits.to(dtype=torch.float32))
-        return violation.pow(2).mean()
+    def compute_l_tree(
+        self,
+        parent_logits: Tensor,
+        child_logits: Tensor,
+        edge_mask: Tensor | None = None,
+    ) -> Tensor:
+        """A4 squared hinge（FP32）：支持可选 ``edge_mask`` 掩码均值（防全 False 除零）。"""
+        violation = torch.relu(
+            child_logits.to(dtype=torch.float32) - parent_logits.to(dtype=torch.float32)
+        )
+        sq = violation.pow(2)
+        if edge_mask is None:
+            return sq.mean()
+        mask = edge_mask.to(device=sq.device, dtype=torch.float32)
+        if mask.ndim == 1 and sq.ndim == 2:
+            mask = mask.unsqueeze(0).expand_as(sq)
+        return (sq * mask).sum() / mask.sum().clamp(min=1.0)
 
     def compute_l_skew(
         self,
         depth_distribution: Tensor,
         min_level: int | None = None,
         prior_type: PriorType | None = None,
+        active_max_t: Tensor | None = None,
     ) -> Tensor:
-        """``KL(P ‖ Q)``（FP32），P=Q 时为 0；P(d)=0 的项按 0·log0=0 处理。"""
+        """``KL(P ‖ Q)``（FP32），支持 ``active_max_t`` 掩码重归一化。"""
         p = depth_distribution.flatten().to(dtype=torch.float32)
         m = self.min_level if min_level is None else min_level
         pt = self.prior_type if prior_type is None else prior_type
         max_lv = m + p.shape[0] - 1
-        q = balanced_prior(max_lv, min_level=m, prior_type=pt, device=p.device)
+        q = balanced_prior(
+            max_lv, min_level=m, prior_type=pt, device=p.device, active_max_t=active_max_t
+        )
         q_safe = q.clamp(min=EPS)
+        active = p > 0
+        if active_max_t is not None:
+            levels = torch.arange(m, max_lv + 1, device=p.device, dtype=torch.float32)
+            active = active & (levels <= active_max_t.to(device=p.device, dtype=torch.float32))
         terms = torch.where(
-            p > 0, p * (torch.log(p.clamp(min=EPS)) - torch.log(q_safe)), torch.zeros_like(p)
+            active, p * (torch.log(p.clamp(min=EPS)) - torch.log(q_safe)), torch.zeros_like(p)
         )
         return terms.sum()
 
@@ -141,10 +175,13 @@ class R12AuxLoss(nn.Module):
         parent_logits: Tensor,
         child_logits: Tensor,
         depth_distribution: Tensor,
+        *,
+        active_max_t: Tensor | None = None,
+        edge_mask: Tensor | None = None,
     ) -> Tensor:
         return (
-            self._lambda_tree * self.compute_l_tree(parent_logits, child_logits)
-            + self._lambda_skew * self.compute_l_skew(depth_distribution)
+            self._lambda_tree * self.compute_l_tree(parent_logits, child_logits, edge_mask=edge_mask)
+            + self._lambda_skew * self.compute_l_skew(depth_distribution, active_max_t=active_max_t)
         )
 
 

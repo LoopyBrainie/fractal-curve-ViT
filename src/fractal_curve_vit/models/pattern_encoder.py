@@ -5,6 +5,7 @@
     f = scale · Linear([f^(w)])
 
 卷积在 Hilbert 序上计算，结果散回原来的 token 序。默认窗口 (3, 7, 15)。
+输出维度恒等于输入 ``dim``（残差插件契约）。
 """
 
 from __future__ import annotations
@@ -14,13 +15,12 @@ from torch import nn
 
 
 class HilbertPatternEncoder(nn.Module):
-    """按 Hilbert 序做深度可分离卷积，再融合成输出维度。"""
+    """按 Hilbert 序做深度可分离卷积，再融合回 ``dim``。"""
 
     def __init__(
         self,
         dim: int,
         window_sizes: tuple[int, ...] = (3, 7, 15),
-        out_dim: int | None = None,
         dropout: float = 0.0,
     ) -> None:
         super().__init__()
@@ -28,7 +28,6 @@ class HilbertPatternEncoder(nn.Module):
             raise ValueError(f"window sizes must be odd, got {window_sizes}")
         self.dim = dim
         self.window_sizes = tuple(window_sizes)
-        self.out_dim = dim if out_dim is None else out_dim
         self.dropout = dropout
         self.convs = nn.ModuleList(
             [
@@ -39,7 +38,7 @@ class HilbertPatternEncoder(nn.Module):
                 for width in self.window_sizes
             ]
         )
-        self.fusion = nn.Linear(dim * len(self.window_sizes), self.out_dim)
+        self.fusion = nn.Linear(dim * len(self.window_sizes), dim)
         self.scale = nn.Parameter(torch.ones(1))
 
     def forward(self, tokens: torch.Tensor, hilbert_order: torch.Tensor) -> torch.Tensor:

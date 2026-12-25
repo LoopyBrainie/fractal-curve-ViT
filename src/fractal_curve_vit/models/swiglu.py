@@ -1,29 +1,22 @@
 """SwiGLU 前馈。
 
-实际前向，而不是源文件头里已经不再执行的深度混合::
-
-    hidden = align_up(hidden_dim, 64)
     SwiGLU(x) = Dropout(W_out(SiLU(W_gate x) ⊙ W_value x))
     Adaptive(x) = FFN(LayerNorm(x))
 
-``levels_info`` 保留在签名里，不参与计算。隐藏维向上对齐到 64，便于 Tensor Core。
-GELU 兼容路径不对隐藏维做对齐。
+SwiGLU 构造期强制校验 ``hidden_dim % TENSOR_CORE_ALIGNMENT == 0``，禁止静默向上对齐改写。
 """
 
 from __future__ import annotations
-
-from typing import Literal
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-
-FFNType = Literal["gelu", "swiglu"]
-
-
-MLP_RATIO = 8 / 3
-TENSOR_CORE_ALIGNMENT = 64
+from fractal_curve_vit.core.constants import (
+    SWIGLU_MLP_RATIO,
+    TENSOR_CORE_ALIGNMENT,
+)
+from fractal_curve_vit.core.contract import FFNType
 
 
 def align_hidden_dim(value: int, multiple: int = TENSOR_CORE_ALIGNMENT) -> int:
@@ -34,12 +27,12 @@ def align_hidden_dim(value: int, multiple: int = TENSOR_CORE_ALIGNMENT) -> int:
 
 
 def tensor_core_mlp_dim(dim: int) -> int:
-    """``align_up(int(dim * 8 / 3), 64)``。"""
-    return align_hidden_dim(int(dim * MLP_RATIO))
+    """``align_up(int(dim * SWIGLU_MLP_RATIO), TENSOR_CORE_ALIGNMENT)``。"""
+    return align_hidden_dim(int(dim * SWIGLU_MLP_RATIO))
 
 
 class SwiGLUFFN(nn.Module):
-    """``W_out(SiLU(W_gate x) ⊙ W_value x)``。"""
+    """``W_out(SiLU(W_gate x) ⊙ W_value x)``，构造期强制校验 64 对齐。"""
 
     def __init__(
         self,
@@ -49,8 +42,15 @@ class SwiGLUFFN(nn.Module):
         bias: bool = False,
     ) -> None:
         super().__init__()
+        if hidden_dim < 1:
+            raise ValueError(f"hidden_dim must be positive, got {hidden_dim}")
+        if hidden_dim % TENSOR_CORE_ALIGNMENT != 0:
+            raise ValueError(
+                f"SwiGLUFFN hidden_dim ({hidden_dim}) must be a multiple of "
+                f"TENSOR_CORE_ALIGNMENT ({TENSOR_CORE_ALIGNMENT})"
+            )
         self.dim = dim
-        self.hidden_dim = align_hidden_dim(hidden_dim)
+        self.hidden_dim = hidden_dim
         self.w_gate = nn.Linear(dim, self.hidden_dim, bias=bias)
         self.w_value = nn.Linear(dim, self.hidden_dim, bias=bias)
         self.w_out = nn.Linear(self.hidden_dim, dim, bias=bias)
@@ -69,15 +69,13 @@ class AdaptiveFractalFeedForward(nn.Module):
         dim: int,
         hidden_dim: int,
         dropout: float = 0.0,
-        max_level: int = 8,
         ffn_type: FFNType = "swiglu",
         bias: bool = False,
     ) -> None:
         super().__init__()
         self.dim = dim
         self.hidden_dim = hidden_dim
-        self.max_level = max_level
-        self.ffn_type = ffn_type
+        self.ffn_type: FFNType = ffn_type
         self.norm = nn.LayerNorm(dim)
         if ffn_type == "swiglu":
             self.swiglu: SwiGLUFFN | None = SwiGLUFFN(dim, hidden_dim, dropout, bias=bias)
@@ -94,8 +92,7 @@ class AdaptiveFractalFeedForward(nn.Module):
         else:
             raise ValueError(f"ffn_type must be 'gelu' or 'swiglu', got {ffn_type!r}")
 
-    def forward(self, x: torch.Tensor, levels_info: object | None = None) -> torch.Tensor:
-        del levels_info
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         normalized = self.norm(x)
         if self.swiglu is not None:
             return self.swiglu(normalized)
@@ -106,8 +103,8 @@ class AdaptiveFractalFeedForward(nn.Module):
 
 __all__ = [
     "AdaptiveFractalFeedForward",
+    "FFNType",
     "SwiGLUFFN",
-    "MLP_RATIO",
     "align_hidden_dim",
     "tensor_core_mlp_dim",
 ]

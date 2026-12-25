@@ -17,7 +17,23 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fractal_curve_vit.core.contract import FractalViTConfig, derive_static_spec
 from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
+
+
+def _make_embed(dim: int, conv_layers: int = 2, use_batch_norm: bool = True) -> HilbertNativePatchEmbed:
+    cfg = FractalViTConfig(
+        channels=3,
+        dim=dim,
+        heads=1,
+        dim_head=dim,
+        num_classes=2,
+        base_patch_size=4,
+        conv_layers=conv_layers,
+        use_batch_norm=use_batch_norm,
+        rope_mode="none",
+    )
+    return HilbertNativePatchEmbed(cfg, derive_static_spec(cfg))
 
 
 def _reference(embed: HilbertNativePatchEmbed, images: torch.Tensor) -> torch.Tensor:
@@ -36,7 +52,7 @@ def _reference(embed: HilbertNativePatchEmbed, images: torch.Tensor) -> torch.Te
 
 
 def test_default_stem_halves_channels_then_returns_dim() -> None:
-    embed = HilbertNativePatchEmbed(channels=3, dim=64, base_patch_size=4, conv_layers=2)
+    embed = _make_embed(dim=64, conv_layers=2)
     stem, _, _, expand, _, last = embed.shared_conv
     assert isinstance(stem, nn.Conv2d)
     assert stem.in_channels == 3
@@ -52,9 +68,7 @@ def test_default_stem_halves_channels_then_returns_dim() -> None:
 
 def test_output_shape_and_values_match_documented_stack() -> None:
     torch.manual_seed(0)
-    embed = HilbertNativePatchEmbed(
-        channels=3, dim=16, base_patch_size=4, conv_layers=2, use_batch_norm=False
-    )
+    embed = _make_embed(dim=16, conv_layers=2, use_batch_norm=False)
     embed.eval()
     images = torch.randn(2, 3, 32, 32)
     with torch.no_grad():
@@ -65,7 +79,7 @@ def test_output_shape_and_values_match_documented_stack() -> None:
 
 
 def test_single_layer_keeps_dim_and_has_no_extra_activation() -> None:
-    embed = HilbertNativePatchEmbed(channels=3, dim=16, base_patch_size=4, conv_layers=1)
+    embed = _make_embed(dim=16, conv_layers=1)
     stem, _, activation = embed.shared_conv
     assert stem.out_channels == 16
     assert isinstance(activation, nn.Identity)
