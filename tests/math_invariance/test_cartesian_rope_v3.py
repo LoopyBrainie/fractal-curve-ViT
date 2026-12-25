@@ -1,124 +1,97 @@
-"""Cartesian 2D RoPE — 架构公式，不是源实现的缩放错误。
+"""2D Axial 坐标 RoPE（替代 atan2 极角退化实现）。
 
-架构要求
+核心契约
 --------
-1. ``θ = atan2(y, x)``
-2. 第 i 对维度的相位是 ``φ_i = θ · θ_base^{-2i/D}``，不是 ``cos(θ) · freq``
-3. 旋转矩阵保持模长：``||R q|| = ||q||``
-4. 相对角恒等式：``cos(θ_j - θ_i) = cos θ_i cos θ_j + sin θ_i sin θ_j``
-5. 频率基长度是 ``D/2``，并且 ``freq_0 = 1``
-
-源 ``apply_rotation`` 把已经取过 cos/sin 的角再乘频率。那不是旋转，
-``freq ≠ 1`` 时模长会被改写。本测试必须拒绝那种实现。
+1. ``dim % 4 == 0``，前半维编码 x、后半维编码 y，各自 ``dim // 4`` 对频率。
+2. 频率基 ``ω_k = θ_base^{-4k/D}`` 且 ``ω_0 = 1``。
+3. 保留径向距离与二维坐标：``L=4``（16×16=256 格）中心坐标编码冲突率为 0%。
+4. ``depth <= 0``（CLS 与 padding）旋转严格为单位矩阵。
+5. ``||R q|| == ||q||``（模长守恒），无 ``cos/sin → atan2`` 往返，无 host sync。
 """
 
 from __future__ import annotations
 
-import math
-import sys
 from pathlib import Path
 
 import pytest
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+from fractal_curve_vit.models.fractal_path import coords_from_paths, quadrant_paths
+from fractal_curve_vit.models.fractal_rope import Cartesian2DRoPE, resolve_c4_max_level
 
-from fractal_curve_vit.models.fractal_rope import Cartesian2DRoPE  # noqa: E402
+_ROPE_SRC = Path(__file__).resolve().parents[2] / "src/fractal_curve_vit/models/fractal_rope.py"
 
 
 def _freqs(dim: int, theta: float) -> torch.Tensor:
-    index = torch.arange(dim // 2, dtype=torch.float32)
-    return theta ** (-2.0 * index / dim)
+    index = torch.arange(dim // 4, dtype=torch.float32)
+    return theta ** (-4.0 * index / dim)
 
 
-class TestAngleDefinition:
-    def test_forward_is_atan2(self) -> None:
-        rope = Cartesian2DRoPE(8, theta=10000.0)
-        coords = torch.tensor(
-            [[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [-0.4, 0.3], [0.2, -0.5]]]
-        )
-        cos_t, sin_t = rope(coords)
-        expected = torch.atan2(coords[..., 1], coords[..., 0])
-        torch.testing.assert_close(torch.atan2(sin_t, cos_t), expected, atol=1e-6, rtol=1e-6)
-        torch.testing.assert_close(cos_t**2 + sin_t**2, torch.ones_like(cos_t), atol=1e-6, rtol=0)
-
-    def test_relative_angle_identity(self) -> None:
-        rope = Cartesian2DRoPE(4)
-        coords = torch.tensor([[[0.2, 0.1], [-0.3, 0.8], [0.5, -0.2]]])
-        cos_t, sin_t = rope(coords)
-        cos_i = cos_t[:, :, None]
-        cos_j = cos_t[:, None, :]
-        sin_i = sin_t[:, :, None]
-        sin_j = sin_t[:, None, :]
-        relative = cos_i * cos_j + sin_i * sin_j
-        theta = torch.atan2(coords[..., 1], coords[..., 0])
-        expected = torch.cos(theta[:, :, None] - theta[:, None, :])
-        torch.testing.assert_close(relative, expected, atol=1e-6, rtol=1e-6)
-
-    def test_frequency_basis(self) -> None:
-        dim, theta = 8, 1000.0
-        rope = Cartesian2DRoPE(dim, theta=theta)
-        assert rope.freqs.shape == (dim // 2,)
-        torch.testing.assert_close(rope.freqs, _freqs(dim, theta), atol=1e-6, rtol=1e-6)
+class TestAxialDefinition:
+    def test_frequency_basis_and_divisibility(self) -> None:
+        rope = Cartesian2DRoPE(8, theta=1000.0)
+        assert rope.freqs.shape == (2,)
+        torch.testing.assert_close(rope.freqs, _freqs(8, 1000.0), atol=1e-6, rtol=1e-6)
         assert rope.freqs[0].item() == 1.0
 
-    def test_odd_dim_rejected(self) -> None:
         with pytest.raises(ValueError):
-            Cartesian2DRoPE(7)
+            Cartesian2DRoPE(6)
+        with pytest.raises(ValueError):
+            Cartesian2DRoPE(0)
+
+    def test_zero_collision_on_l4_grid_centers(self) -> None:
+        rope = Cartesian2DRoPE(8, theta=10000.0)
+        gx, gy = torch.meshgrid(torch.arange(16), torch.arange(16), indexing="xy")
+        paths = quadrant_paths(gx.reshape(-1), gy.reshape(-1), max_level=4)
+        depths = torch.full((256,), 4, dtype=torch.long)
+        coords = coords_from_paths(paths, depths, max_level=4, center=True)
+        cos_phi, sin_phi = rope(coords.unsqueeze(0), depths=depths.unsqueeze(0), grid_scale=16.0)
+        # Signature using (cos_x0, sin_x0, cos_y0, sin_y0) uniquely identifies all 256 cells
+        sig = torch.stack((cos_phi[0, :, 0], sin_phi[0, :, 0], cos_phi[0, :, 2], sin_phi[0, :, 2]), dim=-1)
+        unique_cells = torch.unique(torch.round(sig, decimals=5), dim=0)
+        assert unique_cells.shape[0] == 256
+
+    def test_depth_zero_and_padding_are_identity(self) -> None:
+        rope = Cartesian2DRoPE(8)
+        coords = torch.tensor([[[0.5, 0.5], [0.25, 0.75]]])
+        depths = torch.tensor([[0, -1]])
+        cos_phi, sin_phi = rope(coords, depths=depths, grid_scale=8.0)
+        torch.testing.assert_close(cos_phi, torch.ones_like(cos_phi))
+        torch.testing.assert_close(sin_phi, torch.zeros_like(sin_phi))
 
 
 class TestRotationPrinciple:
-    def test_each_pair_rotates_by_angle_times_frequency(self) -> None:
+    def test_each_half_rotates_by_axis_position_times_frequency(self) -> None:
         dim, theta_base = 8, 10000.0
         rope = Cartesian2DRoPE(dim, theta=theta_base)
-        theta = 0.7
-        coords = torch.tensor([[[math.cos(theta), math.sin(theta)]]])
-        cos_t, sin_t = rope(coords)
+        coords = torch.tensor([[[0.3, 0.7]]])
+        cos_phi, sin_phi = rope(coords, grid_scale=10.0)
         query = torch.zeros(1, 2, 1, dim)
         query[..., 0::2] = 1.0
-        rotated, _ = rope.apply_rotation(query, query.clone(), cos_t, sin_t)
-        phi = theta * _freqs(dim, theta_base)
+        rotated, _ = rope.apply_rotation(query, query.clone(), cos_phi, sin_phi)
+        freqs = _freqs(dim, theta_base)
+        phi = torch.cat((3.0 * freqs, 7.0 * freqs), dim=-1)
         torch.testing.assert_close(rotated[0, 0, 0, 0::2], torch.cos(phi), atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(rotated[0, 0, 0, 1::2], torch.sin(phi), atol=1e-5, rtol=1e-5)
 
-    def test_modulus_preserved_when_frequency_is_not_one(self) -> None:
+    def test_modulus_preserved_and_no_atan2_roundtrip(self) -> None:
         rope = Cartesian2DRoPE(16, theta=10000.0)
-        coords = torch.tensor([[[0.2, 0.9], [-0.4, 0.1], [0.0, -1.0]]])
-        cos_t, sin_t = rope(coords)
+        coords = torch.tensor([[[0.2, 0.9], [0.4, 0.1], [0.8, 0.8]]])
+        cos_phi, sin_phi = rope(coords, grid_scale=16.0)
         query = torch.randn(2, 3, 3, 16)
         key = torch.randn(2, 3, 3, 16)
-        q_rot, k_rot = rope.apply_rotation(query, key, cos_t, sin_t)
+        q_rot, k_rot = rope.apply_rotation(query, key, cos_phi, sin_phi)
         torch.testing.assert_close(q_rot.norm(dim=-1), query.norm(dim=-1), atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(k_rot.norm(dim=-1), key.norm(dim=-1), atol=1e-5, rtol=1e-5)
 
-    def test_rejects_source_scaling_bug(self) -> None:
-        """源实现用 ``freq * cos(θ)``。那不是 ``cos(θ · freq)``，必须被本测试拒绝。"""
-        dim = 8
-        rope = Cartesian2DRoPE(dim, theta=10000.0)
-        theta = 1.1
-        coords = torch.tensor([[[math.cos(theta), math.sin(theta)]]])
-        cos_t, sin_t = rope(coords)
-        query = torch.zeros(1, 1, 1, dim)
-        query[..., 0] = 1.0
-        rotated, _ = rope.apply_rotation(query, query.clone(), cos_t, sin_t)
-        freqs = _freqs(dim, 10000.0)
-        buggy = freqs * math.cos(theta)
-        assert not torch.allclose(rotated[0, 0, 0, 0::2], buggy, atol=1e-3, rtol=1e-3)
-
-    def test_dimension_must_match_registered_basis(self) -> None:
-        rope = Cartesian2DRoPE(8)
-        coords = torch.zeros(1, 2, 2)
-        cos_t, sin_t = rope(coords)
-        query = torch.randn(1, 1, 2, 4)
-        with pytest.raises(ValueError):
-            rope.apply_rotation(query, query, cos_t, sin_t)
-
-
-class TestGpuContract:
-    def test_no_host_sync_in_module(self) -> None:
-        source = Path(
-            "/home/brra1n0/myProject/fractal-curve-ViT/src/fractal_curve_vit/models/fractal_rope.py"
-        ).read_text()
-        cartesian = source.split("class Cartesian2DRoPE", 1)[1]
+        cartesian = _ROPE_SRC.read_text(encoding="utf-8").split("class Cartesian2DRoPE", 1)[1]
+        assert "atan2" not in cartesian
         assert "torch._dynamo.disable" not in cartesian
         assert ".item()" not in cartesian
+
+    def test_resolve_c4_max_level(self) -> None:
+        assert resolve_c4_max_level(224, 4, dim_topo=48) == 6
+        assert resolve_c4_max_level(32, 4, dim_topo=24) == 3
+        assert resolve_c4_max_level(2, 4, dim_topo=24) == 1
+        with pytest.raises(ValueError):
+            resolve_c4_max_level(224, 4, dim_topo=14, max_level_limit=6)

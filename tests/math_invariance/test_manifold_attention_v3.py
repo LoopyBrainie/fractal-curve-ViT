@@ -69,8 +69,10 @@ def test_split_scale_and_mask_match_documented_flow() -> None:
         qkv = module.qkv(x).reshape(batch, length, 3, module.heads, module.dim_head)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
         phys = module.dim_head // 4
-        coords = coords_from_paths(paths, depths, module.max_level)
-        cos_t, sin_t = module.rope_cartesian(coords)
+        coords = coords_from_paths(paths, depths, module.max_level, center=True)
+        cos_t, sin_t = module.rope_cartesian(
+            coords, depths=depths, grid_scale=float(1 << module.max_level)
+        )
         q_phys, k_phys = module.rope_cartesian.apply_rotation(q[..., :phys], k[..., :phys], cos_t, sin_t)
         q_topo = module.rope_fractal(q[..., phys:], levels)
         k_topo = module.rope_fractal(k[..., phys:], levels)
@@ -115,8 +117,9 @@ def test_rejects_incompatible_head_dim() -> None:
 
 
 def test_no_host_sync_in_attention() -> None:
-    source = open(
-        "/home/brra1n0/myProject/fractal-curve-ViT/src/fractal_curve_vit/models/manifold_attention.py"
-    ).read()
+    source = (
+        __import__("pathlib").Path(__file__).resolve().parents[2]
+        / "src/fractal_curve_vit/models/manifold_attention.py"
+    ).read_text(encoding="utf-8")
     assert ".item()" not in source
     assert "torch._dynamo.disable" not in source

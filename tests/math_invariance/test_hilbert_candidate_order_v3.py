@@ -53,9 +53,9 @@ def test_forward_scored_passes_that_order() -> None:
     )
     seen: dict[str, torch.Tensor | None] = {}
 
-    def record(scores, hard=False, uniform=None, hilbert_order=None):
+    def record(scores, hard=None, uniform=None, hilbert_order=None):
         seen["order"] = None if hilbert_order is None else hilbert_order.detach().clone()
-        return model.candidate_splitter.__class__.select_topk_ste(
+        return model.candidate_splitter.__class__.select_topk_ste_with_probs(
             model.candidate_splitter,
             scores,
             hard=hard,
@@ -63,7 +63,7 @@ def test_forward_scored_passes_that_order() -> None:
             hilbert_order=hilbert_order,
         )
 
-    model.candidate_splitter.select_topk_ste = record
+    model.candidate_splitter.select_topk_ste_with_probs = record
     boxes = torch.tensor(
         [[i, 0, i + 1, 1] for i in range(12)],
         dtype=torch.float32,

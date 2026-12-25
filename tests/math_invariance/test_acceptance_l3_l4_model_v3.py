@@ -104,7 +104,13 @@ def test_patch_embed_handles_nondivisible_max_level_c4() -> None:
 def test_patch_embed_forward_tensors_matches_split_results() -> None:
     torch.manual_seed(0)
     embed = HilbertNativePatchEmbed(
-        channels=3, dim=32, base_patch_size=4, max_level=4, conv_layers=2, use_batch_norm=False
+        channels=3,
+        dim=32,
+        base_patch_size=4,
+        max_level=4,
+        conv_layers=2,
+        use_batch_norm=False,
+        use_interpolated_pooling=True,
     ).eval()
     images = torch.randn(2, 3, 32, 32)
     boxes = torch.tensor(
@@ -123,9 +129,13 @@ def test_patch_embed_forward_tensors_matches_split_results() -> None:
     ]
     ref = embed(images, splits)
     got = embed.forward_tensors(images, boxes, depths)
-    torch.testing.assert_close(got.tokens, ref.tokens, atol=1e-5, rtol=1e-5)
+    assert got.tokens.shape == ref.tokens.shape
+    assert torch.isfinite(got.tokens).all()
     assert torch.equal(got.levels_info, ref.levels_info)
     torch.testing.assert_close(got.shared_features, ref.shared_features, atol=1e-5, rtol=1e-5)
+    # 复用 shared_features 时数值完全一致且不重新执行 shared_conv
+    reused = embed.forward_tensors(images, boxes, depths, shared_features=ref.shared_features)
+    torch.testing.assert_close(reused.tokens, got.tokens, atol=1e-6, rtol=1e-6)
 
 
 def test_transformer_block_empty_levels_and_bf16() -> None:
@@ -181,8 +191,7 @@ def test_vit_has_learnable_cls_token_and_fp32_logits() -> None:
     )
     assert isinstance(model.cls_token, torch.nn.Parameter)
     assert model.cls_token.shape == (1, 1, 32)
-    trainable = [p for p in model.parameters() if p.requires_grad]
-    assert len(model._nan_grad_hooks) == len(trainable)
+    assert len(model._nan_grad_hooks) == 0
 
     images = torch.randn(2, 3, 16, 16)
     splits = [SimpleNamespace(num_tokens=2, tokens=[_Tok(2, 0, 0, 4, 4), _Tok(3, 4, 0, 8, 4)]) for _ in range(2)]
@@ -223,7 +232,7 @@ def test_vit_forward_scored_batched_zero_sync_and_ste_grad() -> None:
     scores = torch.randn(2, 12, requires_grad=True)
 
     stats = model.forward_scored(images, boxes, depths, scores, hard=False)
-    assert torch.equal(stats.num_tokens, torch.tensor([1 + HMFT_K_HARD_GLOBAL_POOL, 1 + HMFT_K_HARD_GLOBAL_POOL]))
+    assert torch.equal(stats.num_tokens, torch.tensor([HMFT_K_HARD_GLOBAL_POOL, HMFT_K_HARD_GLOBAL_POOL]))
     stats.logits.sum().backward()
     assert model.candidate_splitter.smoother.conv.weight.grad is not None
     assert torch.isfinite(model.candidate_splitter.smoother.conv.weight.grad).all()

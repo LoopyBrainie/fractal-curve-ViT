@@ -18,9 +18,7 @@ from fractal_curve_vit.models.hilbert_entmax import (
     entmax_1_5,
 )
 
-_SOURCE = Path(
-    "/home/brra1n0/myProject/fractal-curve-ViT/src/fractal_curve_vit/models/hilbert_entmax.py"
-)
+_SOURCE = Path(__file__).resolve().parents[2] / "src/fractal_curve_vit/models/hilbert_entmax.py"
 
 
 def test_entmax15_matches_threshold_characterization() -> None:
@@ -104,7 +102,7 @@ def test_splitter_is_projection_plus_complexity_then_topk() -> None:
 
 
 def test_score_grad_firewall_is_unconditional() -> None:
-    splitter = HilbertOrderedEntmaxSplitter(dim=1)
+    splitter = HilbertOrderedEntmaxSplitter(dim=1, enable_grad_firewall=True)
     with torch.no_grad():
         splitter.feature_proj.weight.copy_(torch.eye(1))
         splitter.feature_proj.bias.zero_()

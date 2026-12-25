@@ -1,10 +1,7 @@
-"""FPN 层级与 ROI 采样密度。
+"""下采样 FPN 相对深度层级与 ROI 采样密度。
 
-文档分段是闭边界，不是半开桶：
-
-    depth <= 2        → FPN 最粗层，sampling_ratio = 1
-    2 < depth <= 4    → 中间层，sampling_ratio = 2
-    depth > 4         → 最细层 FPN_0，sampling_ratio = 4
+    fpn_level(d, L_fpn, ref_max_level) = clamp(ref_max_level - d, 0, L_fpn - 1)
+    sampling_ratio: d <= 2 → 1, 2 < d <= 4 → 2, d > 4 → 4
 """
 
 from __future__ import annotations
@@ -25,24 +22,24 @@ def test_closed_depth_bins() -> None:
         torch.tensor([1, 1, 1, 2, 2, 4, 4]),
     )
     torch.testing.assert_close(
-        fpn_level(depths, fpn_levels=3),
-        torch.tensor([2, 2, 2, 1, 1, 0, 0]),
+        fpn_level(depths, fpn_levels=3, ref_max_level=4),
+        torch.tensor([2, 2, 2, 1, 0, 0, 0]),
     )
 
 
-def test_select_fpn_level_uses_documented_bins() -> None:
+def test_select_fpn_level_uses_relative_ref_max_level() -> None:
     embed = HilbertNativePatchEmbed(
         channels=3,
         dim=8,
         base_patch_size=4,
-        max_level=8,
+        max_level=4,
         conv_layers=3,
         use_batch_norm=False,
     )
-    depths = torch.tensor([1, 2, 3, 4, 5])
+    depths = torch.tensor([1, 2, 3, 4])
     torch.testing.assert_close(
         embed._select_fpn_level(depths),
-        torch.tensor([2, 2, 1, 1, 0]),
+        torch.tensor([2, 2, 1, 0]),
     )
 
 
@@ -75,7 +72,6 @@ def test_roi_align_receives_closed_sampling_ratio(monkeypatch) -> None:
     depths = torch.tensor([2, 4, 5])
     embed._dynamic_roi_align(features, boxes, depths)
     assert sorted(c["ratio"] for c in calls) == [1, 2, 4]
-    # 文档 §1.2.4 的固定调用参数。
     for call in calls:
         assert tuple(call["output_size"]) == (1, 1)
         assert call["spatial_scale"] == 1.0

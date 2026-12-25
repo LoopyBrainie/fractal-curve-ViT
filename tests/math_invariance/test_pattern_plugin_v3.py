@@ -18,7 +18,7 @@ from fractal_curve_vit.models.fractal_vit import FractalCurveViT
 class _Recorder(nn.Module):
     def forward(self, tokens: torch.Tensor, hilbert_order: torch.Tensor) -> torch.Tensor:
         self.last_order = hilbert_order.detach().clone()
-        return tokens
+        return torch.zeros_like(tokens)
 
 
 def test_plugin_receives_stable_hilbert_order() -> None:
@@ -30,6 +30,7 @@ def test_plugin_receives_stable_hilbert_order() -> None:
         depth=0,
         max_level=2,
         use_pattern_plugin=True,
+        use_final_norm=False,
     )
     model.pattern_encoder = _Recorder()
     data = torch.tensor(
@@ -45,7 +46,9 @@ def test_plugin_receives_stable_hilbert_order() -> None:
     levels = LevelsInfo(data, max_level=2)
     tokens = torch.randn(1, 3, 16)
     stats = model(tokens, levels)
-    expected = torch.argsort(hilbert_index(levels.paths, levels.depths), dim=-1, stable=True)
+    patch_h = hilbert_index(levels.paths[:, 1:], levels.depths[:, 1:])
+    patch_h = torch.where(levels.depths[:, 1:] < 0, torch.full_like(patch_h, torch.iinfo(torch.long).max), patch_h)
+    expected = torch.argsort(patch_h, dim=-1, stable=True)
     assert torch.equal(model.pattern_encoder.last_order, expected)
     torch.testing.assert_close(stats.transformer_tokens, tokens[:, 1:])
 

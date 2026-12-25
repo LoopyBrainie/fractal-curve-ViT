@@ -129,3 +129,53 @@ def test_splitters_encoder_aux_and_softplus_have_no_graph_break() -> None:
         order,
         torch.ones(2, 16, dtype=torch.long),
     )[0] == 0
+
+
+def test_full_model_adaptive_and_scored_have_no_graph_break() -> None:
+    from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
+
+    torch.manual_seed(0)
+    images = torch.randn(2, 3, 32, 32)
+
+    for splitter_type in ("h1ss", "uniform"):
+        embed = HilbertNativePatchEmbed(
+            channels=3, dim=32, base_patch_size=4, max_level=4, conv_layers=1, use_batch_norm=False
+        )
+        model = FractalCurveViT(
+            dim=32,
+            heads=1,
+            dim_head=32,
+            num_classes=4,
+            depth=2,
+            max_level=4,
+            patch_embed=embed,
+            splitter_type=splitter_type,
+            cand_min_level=1,
+            cand_max_level=2,
+            num_tokens_k=8 if splitter_type == "h1ss" else None,
+            uniform_grid_level=2 if splitter_type == "uniform" else None,
+            use_lca_bias=True,
+            use_pattern_plugin=True,
+            use_value_ste_gate=(splitter_type == "h1ss"),
+        )
+        for is_train in (False, True):
+            model.train(is_train)
+            breaks, graphs = _breaks(model.forward_image_adaptive, images)
+            assert breaks == 0, f"{splitter_type} train={is_train} breaks={breaks}"
+            assert graphs >= 1
+
+    # forward_scored 零图断裂
+    embed_s = HilbertNativePatchEmbed(
+        channels=3, dim=16, base_patch_size=4, max_level=2, conv_layers=1, use_batch_norm=False
+    )
+    model_s = FractalCurveViT(
+        dim=16, heads=1, dim_head=16, num_classes=2, depth=1, max_level=2, patch_embed=embed_s
+    ).eval()
+    boxes = torch.stack(
+        [torch.tensor([i * 2, 0, i * 2 + 2, 2], dtype=torch.float32) for i in range(12)]
+    ).unsqueeze(0).expand(2, -1, -1).contiguous()
+    depths = torch.full((2, 12), 2, dtype=torch.long)
+    scores = torch.randn(2, 12)
+    breaks, graphs = _breaks(model_s.forward_scored, images, boxes, depths, scores)
+    assert breaks == 0
+    assert graphs >= 1

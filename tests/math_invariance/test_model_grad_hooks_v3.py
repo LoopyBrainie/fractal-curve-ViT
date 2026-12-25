@@ -15,10 +15,16 @@ import torch
 from fractal_curve_vit.models.fractal_vit import FractalCurveViT
 
 
-def _model() -> FractalCurveViT:
+def _model(*, enable_nan_grad_hooks: bool = True) -> FractalCurveViT:
     torch.manual_seed(0)
     return FractalCurveViT(
-        dim=16, heads=1, dim_head=16, num_classes=2, depth=1, max_level=2
+        dim=16,
+        heads=1,
+        dim_head=16,
+        num_classes=2,
+        depth=1,
+        max_level=2,
+        enable_nan_grad_hooks=enable_nan_grad_hooks,
     )
 
 
@@ -67,3 +73,13 @@ def test_hook_covers_every_trainable_parameter() -> None:
     model = _model()
     trainable = [p for p in model.parameters() if p.requires_grad]
     assert len(model._nan_grad_hooks) == len(trainable)
+
+
+def test_nan_grad_hooks_disabled_by_default_preserves_inf() -> None:
+    model = _model(enable_nan_grad_hooks=False)
+    assert len(model._nan_grad_hooks) == 0
+    param = model.head.weight
+    with torch.no_grad():
+        param.zero_()
+    param.sqrt().sum().backward()
+    assert torch.isinf(param.grad).all()

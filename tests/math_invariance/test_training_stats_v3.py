@@ -21,7 +21,14 @@ from fractal_curve_vit.models.fractal_vit import FractalCurveViT, pool_tokens
 def test_stats_fields_match_contract() -> None:
     torch.manual_seed(0)
     model = FractalCurveViT(
-        dim=16, heads=1, dim_head=16, num_classes=2, depth=0, max_level=2, pool="cls"
+        dim=16,
+        heads=1,
+        dim_head=16,
+        num_classes=2,
+        depth=0,
+        max_level=2,
+        pool="cls",
+        use_final_norm=False,
     )
     model.eval()
     tokens = torch.randn(1, 3, 16)
@@ -31,7 +38,7 @@ def test_stats_fields_match_contract() -> None:
     with torch.no_grad():
         stats = model(tokens, levels)
 
-    assert torch.equal(stats.num_tokens, torch.tensor([2]))
+    assert torch.equal(stats.num_tokens, torch.tensor([1]))
     assert torch.equal(stats.depth_used, torch.tensor([2]))
     torch.testing.assert_close(stats.features, tokens[:, 0])
     torch.testing.assert_close(stats.transformer_tokens, tokens[:, 1:])
@@ -51,22 +58,29 @@ def test_depth_used_ignores_padding() -> None:
     levels = LevelsInfo(data, max_level=2)
     with torch.no_grad():
         stats = model(tokens, levels)
-    assert torch.equal(stats.num_tokens, torch.tensor([1]))
+    assert torch.equal(stats.num_tokens, torch.tensor([0]))
     assert torch.equal(stats.depth_used, torch.tensor([0]))
 
 
 def test_mean_pool_features_ignore_padding() -> None:
     torch.manual_seed(2)
     model = FractalCurveViT(
-        dim=16, heads=1, dim_head=16, num_classes=2, depth=0, max_level=2, pool="mean"
+        dim=16,
+        heads=1,
+        dim_head=16,
+        num_classes=2,
+        depth=0,
+        max_level=2,
+        pool="mean",
+        use_final_norm=False,
     )
     model.eval()
-    tokens = torch.randn(1, 3, 16)
-    data = torch.tensor([[[0, 0, 0], [1, 0, 2], [0, 0, -1]]], dtype=torch.long)
+    tokens = torch.randn(1, 4, 16)
+    data = torch.tensor([[[0, 0, 0], [1, 0, 2], [0, 1, 1], [0, 0, -1]]], dtype=torch.long)
     levels = LevelsInfo(data, max_level=2)
     with torch.no_grad():
         stats = model(tokens, levels)
     expected = pool_tokens(tokens, levels.depths, "mean")
     torch.testing.assert_close(stats.features, expected)
-    # mean 只平均 depth>=0 的槽位（CLS + 1 个有效 token）。
-    torch.testing.assert_close(stats.features, (tokens[:, 0] + tokens[:, 1]) / 2)
+    # mean 只平均 depth>=0 的 patch 槽位（排除槽位 0 CLS 与 padding）。
+    torch.testing.assert_close(stats.features, (tokens[:, 1] + tokens[:, 2]) / 2)

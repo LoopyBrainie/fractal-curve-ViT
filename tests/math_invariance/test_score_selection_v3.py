@@ -49,4 +49,4 @@ def test_hard_selection_is_topk_and_limits_image_tokens() -> None:
     depths = torch.full((12,), 2)
     images = torch.zeros(1, 3, 32, 32)
     stats = model.forward_scored(images, boxes, depths, scores, hard=True)
-    assert torch.equal(stats.num_tokens, torch.tensor([9]))
+    assert torch.equal(stats.num_tokens, torch.tensor([8]))

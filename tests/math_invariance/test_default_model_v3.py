@@ -45,7 +45,7 @@ def test_default_model_full_image_forward_and_backward() -> None:
     stats = model.forward_image(images, splits)
 
     assert stats.logits.shape == (2, 10)
-    assert torch.equal(stats.num_tokens, torch.tensor([4, 4]))  # CLS + 3
+    assert torch.equal(stats.num_tokens, torch.tensor([3, 3]))  # 排除 CLS，仅计有效 patch
     assert torch.equal(stats.depth_used, torch.tensor([4, 4]))
     assert stats.shared_features.shape == (2, 64, 8, 8)  # H/p = 32/4
 

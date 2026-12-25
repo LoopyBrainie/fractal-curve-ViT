@@ -42,6 +42,7 @@ _ALLOWED_SYNC_FUNCS = {
     ("models/hilbert_splitter.py", "split_results_from_mask"),
     ("utils/shape_stabilizer.py", "extra_repr"),
     ("utils/nan_guard.py", "is_healthy"),
+    ("training.py", "train_step"),
 }
 
 

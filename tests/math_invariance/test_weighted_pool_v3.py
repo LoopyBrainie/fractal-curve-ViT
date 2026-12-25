@@ -21,16 +21,16 @@ def test_uniform_probs_equal_mean_over_valid() -> None:
     depths = torch.tensor([[0, 2, 1, -1]])
     probs = torch.ones(1, 4)
     got = pool_tokens(tokens, depths, "weighted", split_probs=probs)
-    expected = tokens[0, :3].mean(dim=0)
+    expected = tokens[0, 1:3].mean(dim=0)
     torch.testing.assert_close(got[0], expected, atol=1e-6, rtol=1e-6)
 
 
 def test_weights_follow_split_probs() -> None:
-    tokens = torch.tensor([[[1.0], [3.0], [100.0]]])
-    depths = torch.tensor([[0, 1, -1]])  # 第三个是 padding
-    probs = torch.tensor([[3.0, 1.0, 99.0]])
+    tokens = torch.tensor([[[999.0], [1.0], [3.0], [100.0]]])
+    depths = torch.tensor([[0, 1, 1, -1]])  # 槽位 0 是 CLS，第 4 个是 padding
+    probs = torch.tensor([[999.0, 3.0, 1.0, 99.0]])
     got = pool_tokens(tokens, depths, "weighted", split_probs=probs)
-    # padding 权重归零：z = (3*1 + 1*3)/4 = 1.5
+    # CLS 与 padding 权重归零：z = (3*1 + 1*3)/4 = 1.5
     torch.testing.assert_close(got, torch.tensor([[1.5]]), atol=1e-6, rtol=1e-6)
 
 
@@ -56,12 +56,12 @@ def test_weights_sum_to_one_over_valid() -> None:
     depths = torch.tensor([[0, 1, 2, -1, -1], [0, 1, 1, 1, -1]])
     probs = torch.rand(2, 5)
     got = pool_tokens(tokens, depths, "weighted", split_probs=probs)
-    # 手工参照：逐 batch 归一化加权
+    # 手工参照：逐 batch 归一化加权（排除槽位 0 CLS 与 padding）
     for b in range(2):
-        valid = depths[b] >= 0
-        w = probs[b] * valid.float()
+        valid = depths[b, 1:] >= 0
+        w = probs[b, 1:] * valid.float()
         w = w / w.sum().clamp(min=PROB_EPSILON)
-        expected = (tokens[b] * w.unsqueeze(-1)).sum(dim=0)
+        expected = (tokens[b, 1:] * w.unsqueeze(-1)).sum(dim=0)
         torch.testing.assert_close(got[b], expected, atol=1e-6, rtol=1e-6)
 
 
@@ -71,14 +71,21 @@ def test_model_weighted_pool_end_to_end() -> None:
 
     torch.manual_seed(0)
     model = FractalCurveViT(
-        dim=16, heads=1, dim_head=16, num_classes=2, depth=0, max_level=2, pool="weighted"
+        dim=16,
+        heads=1,
+        dim_head=16,
+        num_classes=2,
+        depth=0,
+        max_level=2,
+        pool="weighted",
+        use_final_norm=False,
     )
     model.eval()
-    tokens = torch.randn(1, 3, 16)
-    data = torch.tensor([[[0, 0, 0], [1, 0, 2], [0, 0, -1]]], dtype=torch.long)
+    tokens = torch.randn(1, 4, 16)
+    data = torch.tensor([[[0, 0, 0], [1, 0, 2], [0, 1, 1], [0, 0, -1]]], dtype=torch.long)
     levels = LevelsInfo(data, max_level=2)
-    probs = torch.tensor([[3.0, 1.0, 99.0]])
+    probs = torch.tensor([[999.0, 3.0, 1.0, 99.0]])
     with torch.no_grad():
         stats = model(tokens, levels, split_probs=probs)
-    expected = (3.0 * tokens[0, 0] + 1.0 * tokens[0, 1]) / 4.0
+    expected = (3.0 * tokens[0, 1] + 1.0 * tokens[0, 2]) / 4.0
     torch.testing.assert_close(stats.features[0], expected, atol=1e-5, rtol=1e-5)

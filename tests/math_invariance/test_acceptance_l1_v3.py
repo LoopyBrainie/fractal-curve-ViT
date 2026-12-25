@@ -36,7 +36,7 @@ def _explain(fn, *args) -> tuple[int, int]:
 def test_balanced_prior_accepts_device_keyword() -> None:
     sig = inspect.signature(balanced_prior)
     assert "device" in sig.parameters
-    q = balanced_prior(3, device=torch.device("cpu"))
+    q = balanced_prior(3, prior_type="geometric", device=torch.device("cpu"))
     raw = torch.tensor([4.0 ** (-d) for d in range(4)], dtype=torch.float32)
     torch.testing.assert_close(q, raw / raw.sum(), atol=1e-6, rtol=1e-6)
     assert q.device == torch.device("cpu")

@@ -95,7 +95,7 @@ def test_padding_cannot_change_cls_logits() -> None:
     torch.testing.assert_close(masked.logits, clean.logits, atol=1e-5, rtol=1e-5)
     assert not torch.allclose(leaked.logits, clean.logits, atol=1e-4, rtol=1e-4)
     assert clean.logits.shape == (2, 3)
-    assert torch.equal(clean.num_tokens, torch.tensor([2, 4]))
+    assert torch.equal(clean.num_tokens, torch.tensor([1, 3]))
     assert clean.shared_features is not None
     assert clean.shared_features.shape[0] == 2
     assert clean.shared_features.shape[1] == 32
