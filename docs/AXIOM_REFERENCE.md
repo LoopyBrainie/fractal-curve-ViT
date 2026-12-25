@@ -21,7 +21,7 @@
 | A2 | Determinism | hard=True 完全确定，Gumbel 仅训练态 | test_gumbel_ste_v3 |
 | A3 | Gradient | Gumbel-STE 直通：forward=hard, backward=soft | test_gumbel_ste_v3 |
 | A4 | Tree | 树一致性软约束（R12 L_tree hinge²） | test_r12_aux_loss_v3 |
-| A5 | Consistency | K 硬约束 = HMFT_K_HARD_GLOBAL_POOL=8 | test_hilbert_splitter_v3, test_score_selection_v3 |
+| A5 | Consistency | 默认下限 `HMFT_K_HARD_GLOBAL_POOL=8`；端到端自适应预算 `K <= N_cand // 2`（`[1, 4]` 下取 `64/128`） | test_hilbert_splitter_v3, test_score_selection_v3 |
 | A6 | Simplicity |  splitter < 10K 参数；辅助损失是正则非新损失头 | test_h1ss_param_budget_v3 |
 | A7 | Multi-Resolution Coherence | 多分辨率一致性（h=2^k 块） | INVARIANTS §1.7 遗漏，此处补回；块尺寸 2 幂由 HMFT_BLOCK_SIZES 与 Hilbert 2 幂约束承载 |
 
@@ -31,8 +31,12 @@ INVARIANTS（2026-08-03，untracked）把 best-practice A1–A7 改写成"H1SS 6
 丢掉 A7，A3/A5/A6 名称被替换（Gradient→Gumbel-STE、Consistency→Entmax+K、Simplicity→<10K）。
 本项目测试引用实现公理时以 best-practice A1–A7 为准，INVARIANTS 编号视作其别名。
 
-## R12 系数裁定（用户确认）
+## 扁平多尺度层级特征池语义
 
-公式取 best-practice §14.12；系数初值取 INVARIANTS R12_LAMBDA_TREE/SKEW=0.10，
-可学习（nn.Parameter）。设计 base 1.20/0.40（V13_ALPHA_*）作为备选初值记录，不采用。
+在 `forward_image_adaptive` 中，保留 A4 `child <= parent` 软约束（`L_tree` 惩罚子超父）；扁平 Top-K 选出的集合定义为“粗粒度上下文 + 细粒度细节共存的多尺度层级特征池”，父子同时入选属于预期语义而非缺陷。
+
+## R12 系数裁定（已更新：固定正权重）
+
+公式取 best-practice §14.12；`R12AuxLoss` 采用固定非负 buffer `_lambda_tree = 0.10`、`_lambda_skew = 0.10`（移除无约束 `nn.Parameter` 以防止反向传播推向负值），并暴露只读属性 `alpha_tree` / `alpha_skew`。
+`balanced_prior` 默认 `prior_type="uniform"`（保留 `"geometric"` 可选），且仅在活跃深度区间 `[min_level, max_level]` 归一化；`soft_depth_distribution` 对连续 `soft_probs` 可微。
 源 L_tree 的 parent−child 符号与 §14.12 相反，按 §14.12 的 child−parent 实现。

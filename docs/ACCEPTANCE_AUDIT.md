@@ -86,4 +86,9 @@
 - `features_l` FPN 侧向连接：文档 §1.2.3 未定义且源实现未包含。
 - DropPath 比率：文档 §1.6.1 未给比率（等价 rate=0 恒等）。
 - 区域打分头公式：文档未给默认 H1SS 的区域打分头，分数由调用方传入 `forward_scored`。
-- **数学风险备忘**：`R12AuxLoss` 的可学习系数 `alpha_tree` / `alpha_skew` 按已确认裁定使用 `nn.Parameter` 且初值 `0.10`，未施加非负约束（如 `softplus`）；训练中若出现负权重需在训练器侧监控或通过配置约束。
+- **数学与闭环更新**：
+  - `R12AuxLoss` 已由无约束 `nn.Parameter` 收敛为固定正 buffer（默认 `0.10/0.10`，`prior_type="uniform"`），并新增可微 `soft_depth_distribution`。
+  - `Cartesian2DRoPE` 已重构为 2D Axial 坐标 RoPE（消除 `atan2` 往返与原点退化），并新增 `resolve_c4_max_level`。
+  - `HilbertNativePatchEmbed` 切换为下采样 FPN（`avg_pool2d(2, 2, ceil_mode=True)` + 相对 `fpn_level`）与 GPU 原生 `forward_tensors` batched `F.grid_sample`（支持 `shared_features` 复用）；遗留 `forward` 框缩放翻转为 `1/2**level` 且 `roi_align` 使用 FP32 保护。
+  - `HilbertCurveViT` / `PatchEmbed` / `HilbertOrderedEntmaxSplitter` 默认关闭内置 `nan_to_num` 反向 hook 与梯度防火墙（`enable_nan_grad_hooks=False`、`enable_grad_firewall=False`），确保异常梯度真实抵达 `NaNGuard` 与 `GradScaler`。
+  - 新增 `QuadtreeCandidateGrid` / `RegionScorer` / `UniformGridGenerator`、`FractalViTConfig`、`forward_image_adaptive` 与 `training.py`（`build_param_groups` / `train_step`），达成端到端 `graph_break_count == 0` 与 Stage 0 单 batch 过拟合闭环。
