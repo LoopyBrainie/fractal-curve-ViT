@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Dict, Tuple
 import torch
 import torch.nn as nn
 
-from fractal_curve_vit.core.constants import HilbertTopologyLUT
+from fractal_curve_vit.core.constants import HilbertTopologyLUT, compute_max_level
 
 if TYPE_CHECKING:
     from fractal_curve_vit.core.levels_info import LevelsInfo
@@ -426,42 +426,81 @@ class DirectionAwareSubspacedRoPE(nn.Module):
         return x
 
 
-__all__ = ["Cartesian2DRoPE", "DirectionAwareSubspacedRoPE"]
+def resolve_c4_max_level(
+    image_size: int | Tuple[int, int],
+    min_patch_size: int,
+    dim_topo: int,
+    max_level_limit: int = 8,
+) -> int:
+    """解析满足 C4 约束（``dim_topo % (2 * max_level) == 0``）的合法 ``max_level``。
+
+    从 ``max(1, compute_max_level(...))`` 起步，向上寻找 ``dim_topo // 2`` 的最小合法约数
+    （不超过 ``max_level_limit``）。无合法解时显式抛出 ``ValueError``。
+    """
+    if dim_topo < 2 or dim_topo % 2 != 0:
+        raise ValueError(f"dim_topo must be positive and even, got {dim_topo}")
+    raw = max(1, compute_max_level(image_size, min_patch_size, max_level_limit=max_level_limit))
+    half_topo = dim_topo // 2
+    for level in range(raw, max_level_limit + 1):
+        if half_topo % level == 0:
+            return level
+    raise ValueError(
+        f"No C4-legal max_level in [{raw}, {max_level_limit}] divides dim_topo // 2 = {half_topo}"
+    )
+
+
+__all__ = ["Cartesian2DRoPE", "DirectionAwareSubspacedRoPE", "resolve_c4_max_level"]
+
 
 class Cartesian2DRoPE(nn.Module):
-    """物理坐标上的 2D 旋转位置编码。
+    """2D Axial 坐标旋转位置编码（保留 x、y 二维与径向距离，无三角往返）。
 
-    相位按架构公式计算，而不是把 ``cos(θ)`` 再乘频率::
+    将维度 ``D``（需被 4 整除）均分为 x 与 y 两半，各自 ``D/4`` 对复频率::
 
-        θ = atan2(y, x)
-        φ_i = θ · θ_base^{-2i/D}
-        [x', y'] = [[cos φ, -sin φ], [sin φ, cos φ]] [x, y]
+        ω_k = θ_base^{-4k/D},  k = 0 .. D/4 - 1
+        φ_x = (x · grid_scale) · ω
+        φ_y = (y · grid_scale) · ω
+        φ   = [φ_x ‖ φ_y] · 1[depth > 0]
 
-    ``D`` 是本模块注册的维度。调用方切片后的宽度必须与它一致，
-    否则频率基和向量不再描述同一次旋转。
+    ``forward`` 直接返回 ``(cos φ, sin φ)``，``apply_rotation`` 在 FP32 下直接执行旋转。
     """
 
     def __init__(self, dim: int, theta: float = 10000.0) -> None:
         super().__init__()
-        if dim % 2 != 0:
-            raise ValueError(f"dim must be even, got {dim}")
+        if dim < 4 or dim % 4 != 0:
+            raise ValueError(f"dim must be a positive multiple of 4 for 2D Axial RoPE, got {dim}")
         self.dim = dim
         self.theta = theta
-        index = torch.arange(dim // 2, dtype=torch.float32)
-        self.register_buffer("freqs", theta ** (-2.0 * index / dim), persistent=False)
+        index = torch.arange(dim // 4, dtype=torch.float32)
+        self.register_buffer("freqs", theta ** (-4.0 * index / dim), persistent=False)
 
-    def forward(self, coords: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self,
+        coords: torch.Tensor,
+        depths: torch.Tensor | None = None,
+        grid_scale: float = 1.0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if coords.shape[-1] != 2:
             raise ValueError(f"coords must end with 2, got {tuple(coords.shape)}")
-        angles = torch.atan2(coords[..., 1], coords[..., 0])
-        return torch.cos(angles), torch.sin(angles)
+        with torch.amp.autocast(device_type=coords.device.type, enabled=False):
+            pos = coords.to(dtype=torch.float32) * float(grid_scale)
+            freqs = self.freqs.to(device=coords.device, dtype=torch.float32)
+            phi_x = pos[..., 0:1] * freqs
+            phi_y = pos[..., 1:2] * freqs
+            phi = torch.cat((phi_x, phi_y), dim=-1)
+            if depths is not None:
+                active = (depths > 0).to(dtype=torch.float32).unsqueeze(-1)
+                phi = phi * active
+            cos_phi = torch.cos(phi)
+            sin_phi = torch.sin(phi)
+        return cos_phi, sin_phi
 
     def apply_rotation(
         self,
         query: torch.Tensor,
         key: torch.Tensor,
-        cos_theta: torch.Tensor,
-        sin_theta: torch.Tensor,
+        cos_phi: torch.Tensor,
+        sin_phi: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if query.shape != key.shape:
             raise ValueError(
@@ -471,14 +510,23 @@ class Cartesian2DRoPE(nn.Module):
             raise ValueError(
                 f"query must be [B, H, N, {self.dim}], got {tuple(query.shape)}"
             )
+        expected_freq = self.dim // 2
+        if cos_phi.shape[-1] != expected_freq or sin_phi.shape[-1] != expected_freq:
+            raise ValueError(
+                f"cos_phi/sin_phi must end with {expected_freq}, "
+                f"got {tuple(cos_phi.shape)} and {tuple(sin_phi.shape)}"
+            )
         with torch.amp.autocast(device_type=query.device.type, enabled=False):
-            theta = torch.atan2(sin_theta.to(dtype=torch.float32), cos_theta.to(dtype=torch.float32))
-            freqs = self.freqs.to(device=query.device, dtype=torch.float32)
-            phi = theta.unsqueeze(-1) * freqs
-            cos_phi = torch.cos(phi)
-            sin_phi = torch.sin(phi)
-            q_rot = _rotate_pairs(query.to(dtype=torch.float32), cos_phi, sin_phi)
-            k_rot = _rotate_pairs(key.to(dtype=torch.float32), cos_phi, sin_phi)
+            q_rot = _rotate_pairs(
+                query.to(dtype=torch.float32),
+                cos_phi.to(device=query.device, dtype=torch.float32),
+                sin_phi.to(device=query.device, dtype=torch.float32),
+            )
+            k_rot = _rotate_pairs(
+                key.to(dtype=torch.float32),
+                cos_phi.to(device=query.device, dtype=torch.float32),
+                sin_phi.to(device=query.device, dtype=torch.float32),
+            )
         return q_rot.to(dtype=query.dtype), k_rot.to(dtype=key.dtype)
 
 
@@ -488,12 +536,12 @@ def _rotate_pairs(
     sin_phi: torch.Tensor,
 ) -> torch.Tensor:
     pairs = values.reshape(*values.shape[:-1], values.shape[-1] // 2, 2)
-    cos = cos_phi.unsqueeze(1).unsqueeze(-1)
-    sin = sin_phi.unsqueeze(1).unsqueeze(-1)
+    cos = cos_phi.unsqueeze(1)
+    sin = sin_phi.unsqueeze(1)
     rotated = torch.stack(
         (
-            cos[..., 0] * pairs[..., 0] - sin[..., 0] * pairs[..., 1],
-            sin[..., 0] * pairs[..., 0] + cos[..., 0] * pairs[..., 1],
+            cos * pairs[..., 0] - sin * pairs[..., 1],
+            sin * pairs[..., 0] + cos * pairs[..., 1],
         ),
         dim=-1,
     )

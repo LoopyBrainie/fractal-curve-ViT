@@ -129,11 +129,39 @@ class HilbertLocalComplexity(nn.Module):
 class HilbertOrderedEntmaxSplitter(nn.Module):
     """投影与 Hilbert 复杂度相加后做 1.5-entmax，再取 top-k。"""
 
-    def __init__(self, dim: int) -> None:
+    def __init__(self, dim: int, enable_grad_firewall: bool = False) -> None:
         super().__init__()
+        self.enable_grad_firewall = enable_grad_firewall
         self.feature_proj = nn.Linear(dim, dim)
         self.complexity = HilbertLocalComplexity(dim)
         self.register_buffer("nonfinite_grad_count", torch.zeros((), dtype=torch.long))
+
+    def select_topk_ste_with_probs(
+        self,
+        features: torch.Tensor,
+        hilbert_order: torch.Tensor,
+        depths: torch.Tensor,
+        k: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """返回与 H1SS 同构的 ``(mask_ste, selected, soft_probs)``。"""
+        combined = self.feature_proj(features) + self.complexity(features, hilbert_order)
+        dense = entmax_1_5(combined, dim=1)
+        scores = dense.mean(dim=-1)
+        if self.enable_grad_firewall:
+            scores = _EntmaxGradFirewall.apply(scores, self.nonfinite_grad_count)
+        selectable = torch.where(depths >= 0, scores, torch.full_like(scores, -1.0e4))
+        n_cand = scores.shape[-1]
+        k_eff = min(k, n_cand)
+        if k_eff >= n_cand:
+            selected = torch.arange(n_cand, device=scores.device, dtype=torch.long).expand(
+                scores.shape[0], n_cand
+            )
+            hard_mask = torch.ones_like(scores)
+        else:
+            selected = selectable.topk(k_eff, dim=-1).indices
+            hard_mask = torch.zeros_like(scores).scatter_(1, selected, 1.0)
+        mask_ste = (hard_mask - scores).detach() + scores
+        return mask_ste, selected, scores
 
     def forward(
         self,
@@ -145,9 +173,10 @@ class HilbertOrderedEntmaxSplitter(nn.Module):
         combined = self.feature_proj(features) + self.complexity(features, hilbert_order)
         dense = entmax_1_5(combined, dim=1)
         scores = dense.mean(dim=-1)
-        scores = _EntmaxGradFirewall.apply(scores, self.nonfinite_grad_count)
+        if self.enable_grad_firewall:
+            scores = _EntmaxGradFirewall.apply(scores, self.nonfinite_grad_count)
         selectable = torch.where(depths >= 0, scores, torch.full_like(scores, -1.0e4))
-        chosen = selectable.topk(k, dim=-1).indices
+        chosen = selectable.topk(min(k, scores.shape[-1]), dim=-1).indices
         mask = selectable.new_zeros(selectable.shape, dtype=torch.bool).scatter_(1, chosen, True)
         return mask, scores
 

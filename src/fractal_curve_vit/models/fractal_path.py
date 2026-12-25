@@ -105,6 +105,7 @@ def coords_from_paths(
     paths: torch.Tensor,
     depths: torch.Tensor,
     max_level: int,
+    center: bool = False,
 ) -> torch.Tensor:
     """把四叉树路径还原成归一化坐标。
 
@@ -115,6 +116,8 @@ def coords_from_paths(
         y = Σ_{l < depth} ((q_l >> 1) & 1) · 2^{L-1-l}
 
     返回值再除以 ``2^L``，落在 ``[0, 1)``。高位是 y，不是 x。
+    当 ``center=True`` 时，对 ``depth >= 1`` 叠加半格中心偏移 ``2^{-(depth+1)}``，
+    并对 ``depth <= 0``（CLS 与 padding）置零 ``(0, 0)``。
     """
     if max_level == 0:
         return paths.new_zeros(paths.shape[:-1] + (2,), dtype=torch.float32)
@@ -127,7 +130,12 @@ def coords_from_paths(
     x = ((encoded & 1) * weight).sum(dim=-1)
     y = (((encoded >> 1) & 1) * weight).sum(dim=-1)
     grid = float(1 << max_level)
-    return torch.stack((x, y), dim=-1).to(dtype=torch.float32) / grid
+    coords = torch.stack((x, y), dim=-1).to(dtype=torch.float32) / grid
+    if center:
+        active = depths >= 1
+        half_cell = 0.5 * torch.exp2(-depths.clamp(1, max_level).to(dtype=torch.float32))
+        coords = (coords + half_cell.unsqueeze(-1)) * active.to(dtype=torch.float32).unsqueeze(-1)
+    return coords
 
 
 def rotation_states(paths: torch.Tensor) -> torch.Tensor:

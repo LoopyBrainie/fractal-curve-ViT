@@ -47,15 +47,12 @@ from fractal_curve_vit.models.fractal_rope import DirectionAwareSubspacedRoPE
 
 
 def build_fpn_pyramid(features: Tensor, convs: list[nn.Module]) -> list[Tensor]:
-    """``FPN_0 = features``，其后每层是 ``Conv3x3(nearest 2x)``。
-
-    文档还写了 ``+ features_l``，但没有定义 ``features_l``，所以这里不加。
-    """
+    """2× 下采样 FPN 金字塔：``FPN_0 = features``（最细），后续逐级 2× avg_pool + Conv3x3。"""
     pyramid = [features]
     current = features
     for conv in list(convs)[1:]:
-        upsampled = F.interpolate(current, scale_factor=2.0, mode="nearest")
-        current = conv(upsampled)
+        downsampled = F.avg_pool2d(current, kernel_size=2, stride=2, ceil_mode=True)
+        current = conv(downsampled)
         pyramid.append(current)
     return pyramid
 
@@ -67,15 +64,14 @@ def sampling_ratio(depths: Tensor) -> Tensor:
     return torch.where(depths > 4, torch.full_like(ratio, 4), ratio)
 
 
-def fpn_level(depths: Tensor, fpn_levels: int = 3) -> Tensor:
-    """闭边界 FPN 层。浅层走最粗层，``depth > 4`` 走最细的 FPN_0。"""
+def fpn_level(depths: Tensor, fpn_levels: int = 3, ref_max_level: int = 4) -> Tensor:
+    """相对深度 FPN 路由：``clamp(ref_max_level - depths, 0, fpn_levels - 1)``。
+
+    最细候选层 ``d = ref_max_level`` 路由至 ``FPN_0``（1×），次细层路由至 ``FPN_1``（2× 下采样）。
+    """
     if fpn_levels < 1:
         raise ValueError(f"fpn_levels must be positive, got {fpn_levels}")
-    coarse = fpn_levels - 1
-    level = torch.full(depths.shape, coarse, device=depths.device, dtype=torch.long)
-    middle = min(1, coarse)
-    level = torch.where(depths > 2, torch.full_like(level, middle), level)
-    return torch.where(depths > 4, torch.zeros_like(level), level)
+    return (int(ref_max_level) - depths.to(dtype=torch.long)).clamp(0, fpn_levels - 1)
 
 
 
@@ -118,16 +114,24 @@ class HilbertNativePatchEmbed(nn.Module):
         conv_layers: int = 2,
         use_batch_norm: bool = True,
         use_dynamic_weight: bool = False,
-        use_interpolated_pooling: bool = False,
+        use_interpolated_pooling: bool | None = None,
+        use_embed_rope: bool = False,
+        enable_nan_grad_hooks: bool = False,
+        grid_sample_size: int = 2,
     ) -> None:
         super().__init__()
+        if grid_sample_size < 1:
+            raise ValueError(f"grid_sample_size must be positive, got {grid_sample_size}")
 
         self.channels = channels
         self.dim = dim
         self.base_patch_size = base_patch_size
         self.max_level = max_level
         self.use_dynamic_weight = use_dynamic_weight
-        self.use_interpolated_pooling = use_interpolated_pooling
+        self.use_interpolated_pooling = bool(use_interpolated_pooling) if use_interpolated_pooling is not None else False
+        self.use_embed_rope = use_embed_rope
+        self.enable_nan_grad_hooks = enable_nan_grad_hooks
+        self.grid_sample_size = grid_sample_size
 
         # =====================================================================
         # SharedConv: 主降采样 + 感受野扩展
@@ -183,10 +187,11 @@ class HilbertNativePatchEmbed(nn.Module):
         # 层归一化
         self.norm = nn.LayerNorm(dim)
 
-        # C+ RoPE（仅作用于拓扑场 3D/4，严格满足 C4 整除与正偶数子空间约束）
+        # C+ RoPE（默认关闭，仅当 use_embed_rope=True 且满足 C4 时启用）
         topo_dim = dim - dim // 4
         if (
-            max_level >= 1
+            self.use_embed_rope
+            and max_level >= 1
             and topo_dim % max_level == 0
             and (topo_dim // max_level) >= 2
             and (topo_dim // max_level) % 2 == 0
@@ -198,9 +203,11 @@ class HilbertNativePatchEmbed(nn.Module):
             self.rope_fractal = None
 
         # =====================================================================
-        # NaN/Inf 梯度 Hook：构造期一次性注册（避免每 forward 重新注册累积）
+        # NaN/Inf 梯度 Hook：默认关闭以保证 GradScaler/NaNGuard 看到原始梯度
         # =====================================================================
-        self._register_nan_hooks()
+        self._nan_grad_hooks: List[torch.utils.hooks.RemovableHook] = []
+        if self.enable_nan_grad_hooks:
+            self._register_nan_hooks()
 
         # 缓存 channels_last 转换标志
         self._supports_channels_last = True
@@ -247,19 +254,11 @@ class HilbertNativePatchEmbed(nn.Module):
     # ==================================================================
 
     def _select_fpn_level(self, depths: Tensor) -> Tensor:
-        """深度→FPN 层级映射（向量化）。
-
-        映射关系（与原版等价）：
-            depth 1-2 → level 2 (最粗糙)
-            depth 3-4 → level 1
-            depth 5+  → level 0 (最精细)
-
-        闭边界：depth <= 2 最粗，2 < depth <= 4 中间，更深走 FPN_0。
-        """
-        return fpn_level(depths, self.fpn_levels)
+        """深度→FPN 相对层级映射（下采样金字塔：``d = max_level → FPN_0``）。"""
+        return fpn_level(depths, self.fpn_levels, ref_max_level=self.max_level)
 
     # ==================================================================
-    # 单次 batched ROI-Align（按 sampling_ratio 分桶 ≤ 3 次调用）
+    # 单次 batched ROI-Align（遗留 forward 路径，FP32 保护）
     # ==================================================================
 
     def _dynamic_roi_align(
@@ -267,14 +266,9 @@ class HilbertNativePatchEmbed(nn.Module):
         features: Tensor,
         boxes: Tensor,
         depths: Tensor,
+        ref_max_level: int | None = None,
     ) -> Tensor:
-        """单次 batched ROI-Align（按 sampling_ratio 分桶，最多 3 次调用）。
-
-        替代原仓库 ``_dynamic_roi_align`` 的 ``for i in range(3)`` + ``if not mask.any()``：
-        - 预先计算每个 sampling_ratio 的 box 索引（向量化 searchsorted）
-        - 对每个非空桶做单次 batched roi_align（一次性 GPU kernel）
-        - 用 scatter 写入回原位（替代 Python 循环赋值）
-        """
+        """遗留路径 batched ROI-Align（下采样金字塔缩放 ``1 / 2**level``，FP32 执行）。"""
         from torchvision.ops import roi_align  # 已是硬依赖
 
         pyramid = [features] if isinstance(features, Tensor) else list(features)
@@ -284,26 +278,28 @@ class HilbertNativePatchEmbed(nn.Module):
         if count == 0:
             return torch.zeros(0, dim, device=base.device, dtype=base.dtype)
 
+        ref_lv = self.max_level if ref_max_level is None else ref_max_level
         ratios = sampling_ratio(depths)
-        levels = fpn_level(depths, len(pyramid))
+        levels = fpn_level(depths, len(pyramid), ref_max_level=ref_lv)
         pooled = torch.zeros(count, dim, device=base.device, dtype=base.dtype)
         for level, level_features in enumerate(pyramid):
-            scale = 2 ** level
+            inv_scale = 1.0 / float(2 ** level)
             for ratio in (1, 2, 4):
                 chosen = torch.nonzero((levels == level) & (ratios == ratio), as_tuple=False).flatten()
                 if chosen.numel() == 0:
                     continue
-                scaled_boxes = boxes[chosen].clone()
-                scaled_boxes[:, 1:] = scaled_boxes[:, 1:] * scale
-                aligned = roi_align(
-                    level_features,
-                    scaled_boxes,
-                    output_size=(1, 1),
-                    spatial_scale=1.0,
-                    sampling_ratio=ratio,
-                    aligned=True,
-                )
-                pooled[chosen] = aligned.squeeze(-1).squeeze(-1)
+                scaled_boxes = boxes[chosen].clone().to(dtype=torch.float32)
+                scaled_boxes[:, 1:] = scaled_boxes[:, 1:] * inv_scale
+                with torch.amp.autocast(device_type=base.device.type, enabled=False):
+                    aligned = roi_align(
+                        level_features.to(dtype=torch.float32),
+                        scaled_boxes,
+                        output_size=(1, 1),
+                        spatial_scale=1.0,
+                        sampling_ratio=ratio,
+                        aligned=True,
+                    )
+                pooled[chosen] = aligned.squeeze(-1).squeeze(-1).to(dtype=pooled.dtype)
         return pooled
 
     # ==================================================================
@@ -315,12 +311,14 @@ class HilbertNativePatchEmbed(nn.Module):
         features: Tensor | list[Tensor],
         boxes: Tensor,
         depths: Tensor,
+        ref_max_level: int | None = None,
     ) -> Tensor:
-        """按 FPN 层取样，再在该层特征图上做双线性池化。"""
+        """按相对 FPN 层取样，再在该层特征图上做双线性池化（下采样缩放 ``1 / 2**level``）。"""
         pyramid = [features] if isinstance(features, Tensor) else list(features)
         if len(pyramid) == 1:
             return self._interpolated_pool_map(pyramid[0], boxes, depths)
-        levels = fpn_level(depths, len(pyramid))
+        ref_lv = self.max_level if ref_max_level is None else ref_max_level
+        levels = fpn_level(depths, len(pyramid), ref_max_level=ref_lv)
         base = pyramid[0]
         pooled = torch.zeros(boxes.shape[0], base.shape[1], device=base.device, dtype=base.dtype)
         for level, level_features in enumerate(pyramid):
@@ -328,8 +326,10 @@ class HilbertNativePatchEmbed(nn.Module):
             if chosen.numel() == 0:
                 continue
             scaled = boxes[chosen].clone()
-            scaled[:, 1:] = scaled[:, 1:] * (2 ** level)
-            pooled[chosen] = self._interpolated_pool_map(level_features, scaled, depths[chosen])
+            scaled[:, 1:] = scaled[:, 1:] / float(2 ** level)
+            pooled[chosen] = self._interpolated_pool_map(
+                level_features, scaled, depths[chosen]
+            ).to(dtype=pooled.dtype)
         return pooled
 
     def _interpolated_pool_map(
@@ -402,12 +402,12 @@ class HilbertNativePatchEmbed(nn.Module):
                 feat = features[b]  # [D, H, W]
                 sampled = F.grid_sample(
                     feat.unsqueeze(0).expand(b_grids.shape[0], -1, -1, -1),
-                    b_grids,
+                    b_grids.to(dtype=feat.dtype),
                     mode="bilinear",
                     padding_mode="zeros",
                     align_corners=True,
                 )  # [N_b, D, ss, ss]
-                b_pooled = sampled.mean(dim=(2, 3))  # [N_b, D]
+                b_pooled = sampled.mean(dim=(2, 3)).to(dtype=pooled.dtype)  # [N_b, D]
 
                 pooled[b_global] = b_pooled
 
@@ -435,7 +435,9 @@ class HilbertNativePatchEmbed(nn.Module):
             return pooled_features
 
         depths_clamped = depths.clamp(0, self.max_level)
-        depth_onehot = F.one_hot(depths_clamped, num_classes=self.max_level + 1).float()
+        depth_onehot = F.one_hot(depths_clamped, num_classes=self.max_level + 1).to(
+            dtype=pooled_features.dtype
+        )
         gamma = self.depth_gamma(depth_onehot)
         beta = self.depth_beta(depth_onehot)
         return pooled_features * gamma + beta
@@ -483,12 +485,12 @@ class HilbertNativePatchEmbed(nn.Module):
 
         if total_tokens == 0:
             tokens = torch.zeros(
-                len(split_results), 1, self.dim, device=device, dtype=dtype
+                len(split_results), 1, self.dim, device=device, dtype=features.dtype
             )
-            levels_info = torch.zeros(
-                len(split_results), 1, self.max_level + 1, dtype=torch.long, device=device
+            levels_info = torch.full(
+                (len(split_results), 1, self.max_level + 1), -1, dtype=torch.long, device=device
             )
-            levels_info[:, 0, 0] = -1
+            levels_info[:, 0, -1] = 0
             return PatchEmbedOutput(
                 tokens=self.norm(tokens),
                 levels_info=levels_info,
@@ -534,11 +536,9 @@ class HilbertNativePatchEmbed(nn.Module):
         if self.use_dynamic_weight:
             pooled = self._apply_depth_modulation(pooled, depths_tensor)
 
-        # 8. 分配到 CLS 切片预留的输出 buffer
-        # 形状：[B, max_tokens+1, dim]，槽位 0 为 CLS 预留（零初始化）
-        # 形状：[B, max_tokens+1, max_level+1]，槽位 0 深度 -1（sentinel）
+        # 8. 分配到 CLS 切片预留的输出 buffer（对齐 pooled.dtype 防 AMP index_put 崩溃）
         tokens = torch.zeros(
-            len(split_results), max_tokens + 1, self.dim, device=device, dtype=dtype
+            len(split_results), max_tokens + 1, self.dim, device=device, dtype=pooled.dtype
         )
         levels_info = torch.full(
             (len(split_results), max_tokens + 1, self.max_level + 1),
@@ -599,27 +599,37 @@ class HilbertNativePatchEmbed(nn.Module):
         images: Tensor,
         boxes: Tensor,
         depths: Tensor,
+        normalized_boxes: bool = False,
+        precomputed_paths: Tensor | None = None,
+        ref_max_level: int | None = None,
+        shared_features: Tensor | None = None,
     ) -> PatchEmbedOutput:
-        """GPU 原生张量入口：零 Python 对象转换、零 ``.tolist()`` 同步。
+        """GPU 原生零图断裂张量入口：统一 batched ``F.grid_sample`` + 静态层掩码求和。
 
         Args:
             images: ``[B, C, H, W]`` 输入图像。
-            boxes: ``[B, K, 4]`` 像素坐标包围盒 ``(x1, y1, x2, y2)``。
+            boxes: ``[B, K, 4]`` 包围盒 ``(x1, y1, x2, y2)``；由 ``normalized_boxes`` 指定坐标系。
             depths: ``[B, K]`` 每个候选的深度（``[-1, max_level]``，``-1`` 为 padding）。
+            normalized_boxes: ``True`` 表示 ``boxes`` 已在 ``[0, 1]`` 归一化空间。
+            precomputed_paths: 可选预计算四叉树路径 ``[B, K, max_level]``。
+            ref_max_level: 相对 FPN 路由参考深度（默认 ``self.max_level``）。
+            shared_features: 可选复用的 ``shared_conv`` 输出（避免重复计算与 BN 二次更新）。
         """
         device = images.device
-        dtype = images.dtype
+        img_h, img_w = int(images.shape[-2]), int(images.shape[-1])
         batch, num_tokens, _ = boxes.shape
 
-        images_cl = self._ensure_channels_last(images)
-        features = self.shared_conv(images_cl)
+        if shared_features is not None:
+            features = shared_features
+        else:
+            features = self.shared_conv(self._ensure_channels_last(images))
 
         if num_tokens == 0:
-            tokens = torch.zeros(batch, 1, self.dim, device=device, dtype=dtype)
-            levels_info = torch.zeros(
-                batch, 1, self.max_level + 1, dtype=torch.long, device=device
+            tokens = torch.zeros(batch, 1, self.dim, device=device, dtype=features.dtype)
+            levels_info = torch.full(
+                (batch, 1, self.max_level + 1), -1, dtype=torch.long, device=device
             )
-            levels_info[:, 0, 0] = -1
+            levels_info[:, 0, -1] = 0
             return PatchEmbedOutput(
                 tokens=self.norm(tokens),
                 levels_info=levels_info,
@@ -627,32 +637,55 @@ class HilbertNativePatchEmbed(nn.Module):
                 shared_features=features,
             )
 
-        p = float(self.base_patch_size)
-        boxes_f = boxes.to(device=device, dtype=dtype)
-        fx1 = boxes_f[..., 0] / p
-        fy1 = boxes_f[..., 1] / p
-        fx2 = torch.maximum(boxes_f[..., 2] / p, fx1 + 0.5)
-        fy2 = torch.maximum(boxes_f[..., 3] / p, fy1 + 0.5)
-        batch_col = (
-            torch.arange(batch, device=device, dtype=dtype)
-            .unsqueeze(1)
-            .expand(batch, num_tokens)
-        )
-        roi_boxes = torch.stack((batch_col, fx1, fy1, fx2, fy2), dim=-1).reshape(-1, 5)
+        boxes_f = boxes.to(device=device, dtype=torch.float32)
+        if normalized_boxes:
+            x1, y1, x2, y2 = boxes_f[..., 0], boxes_f[..., 1], boxes_f[..., 2], boxes_f[..., 3]
+        else:
+            inv_w = 1.0 / float(max(1, img_w))
+            inv_h = 1.0 / float(max(1, img_h))
+            x1 = boxes_f[..., 0] * inv_w
+            y1 = boxes_f[..., 1] * inv_h
+            x2 = boxes_f[..., 2] * inv_w
+            y2 = boxes_f[..., 3] * inv_h
+
         depths_clamped = depths.to(device=device, dtype=torch.long).clamp(-1, self.max_level)
-        depths_flat = depths_clamped.reshape(-1)
+
+        # 构建固定 S×S 归一化采样网格 [B, K, S*S, 2] ∈ [-1, 1]
+        s = self.grid_sample_size
+        offsets = (torch.arange(s, device=device, dtype=torch.float32) + 0.5) / float(s)
+        ox, oy = torch.meshgrid(offsets, offsets, indexing="xy")
+        ox_f = ox.reshape(1, 1, s * s)
+        oy_f = oy.reshape(1, 1, s * s)
+        gx = (x1.unsqueeze(-1) + (x2 - x1).unsqueeze(-1) * ox_f) * 2.0 - 1.0
+        gy = (y1.unsqueeze(-1) + (y2 - y1).unsqueeze(-1) * oy_f) * 2.0 - 1.0
+        grid = torch.stack((gx, gy), dim=-1)  # [B, K, S*S, 2]
 
         pyramid = build_fpn_pyramid(features, list(self.fpn_conv))
-        if self.use_interpolated_pooling:
-            pooled = self._interpolated_pool(pyramid, roi_boxes, depths_flat)
-        else:
-            pooled = self._dynamic_roi_align(pyramid, roi_boxes, depths_flat)
+        pooled_levels: list[Tensor] = []
+        for level_features in pyramid:
+            sampled = F.grid_sample(
+                level_features,
+                grid.to(dtype=level_features.dtype),
+                mode="bilinear",
+                padding_mode="border",
+                align_corners=False,
+            )  # [B, D, K, S*S]
+            pooled_levels.append(sampled.mean(dim=-1).transpose(1, 2))  # [B, K, D]
+
+        ref_lv = self.max_level if ref_max_level is None else ref_max_level
+        lvl = fpn_level(depths_clamped, len(pyramid), ref_max_level=ref_lv)
+        weights = F.one_hot(lvl, num_classes=len(pyramid)).to(dtype=pooled_levels[0].dtype)
+        pooled = torch.zeros_like(pooled_levels[0])
+        for level_idx, level_pooled in enumerate(pooled_levels):
+            pooled = pooled + weights[..., level_idx : level_idx + 1] * level_pooled
 
         if self.use_dynamic_weight:
-            pooled = self._apply_depth_modulation(pooled, depths_flat)
+            pooled = self._apply_depth_modulation(
+                pooled.reshape(-1, self.dim), depths_clamped.reshape(-1)
+            ).reshape(batch, num_tokens, self.dim)
 
-        tokens = torch.zeros(batch, num_tokens + 1, self.dim, device=device, dtype=dtype)
-        tokens[:, 1:] = pooled.reshape(batch, num_tokens, self.dim)
+        tokens = torch.zeros(batch, num_tokens + 1, self.dim, device=device, dtype=pooled.dtype)
+        tokens[:, 1:] = pooled
 
         levels_info = torch.full(
             (batch, num_tokens + 1, self.max_level + 1),
@@ -661,11 +694,24 @@ class HilbertNativePatchEmbed(nn.Module):
             device=device,
         )
         levels_info[:, 0, -1] = 0
-        paths = quadrant_paths_from_regions(
-            boxes.to(device=device, dtype=torch.long),
-            image_size=(int(images.shape[-2]), int(images.shape[-1])),
-            max_level=self.max_level,
-        )
+        if precomputed_paths is not None:
+            paths = precomputed_paths.to(device=device, dtype=torch.long)
+        elif normalized_boxes:
+            pixel_boxes = torch.stack(
+                (x1 * float(img_w), y1 * float(img_h), x2 * float(img_w), y2 * float(img_h)),
+                dim=-1,
+            )
+            paths = quadrant_paths_from_regions(
+                pixel_boxes.to(dtype=torch.long),
+                image_size=(img_h, img_w),
+                max_level=self.max_level,
+            )
+        else:
+            paths = quadrant_paths_from_regions(
+                boxes.to(device=device, dtype=torch.long),
+                image_size=(img_h, img_w),
+                max_level=self.max_level,
+            )
         levels_info[:, 1:, : self.max_level] = paths
         levels_info[:, 1:, -1] = depths_clamped
 
