@@ -162,7 +162,7 @@ class HilbertNativePatchEmbed(nn.Module):
         self.shared_conv = nn.Sequential(*layers)
 
         # =====================================================================
-        # FPN 金字塔（FPN_0 = features，其后每层 2x nearest 上采样 + 3x3 Conv）
+        # FPN 金字塔（FPN_0 = features，其后每层 2x avg_pool2d 下采样 + 3x3 Conv）
         # 索引 0 使用 Identity，避免创建永不参与计算的死 Conv2d 参数
         # =====================================================================
         self.fpn_levels = min(conv_layers, 3)

@@ -21,7 +21,7 @@
 | A2 | Determinism | hard=True 完全确定，Gumbel 仅训练态 | test_gumbel_ste_v3 |
 | A3 | Gradient | Gumbel-STE 直通：forward=hard, backward=soft | test_gumbel_ste_v3 |
 | A4 | Tree | 树一致性软约束（R12 L_tree hinge²） | test_r12_aux_loss_v3 |
-| A5 | Consistency | 默认下限 `HMFT_K_HARD_GLOBAL_POOL=8`；端到端自适应预算 `K <= N_cand // 2`（`[1, 4]` 下取 `64/128`） | test_hilbert_splitter_v3, test_score_selection_v3 |
+| A5 | Consistency | 默认下限 `HMFT_K_HARD_GLOBAL_POOL=8`；端到端自适应预算约定 `K <= N_cand // 2`（`[1, 4]` 下取 `64/128`，构造期暂未强制校验） | test_hilbert_splitter_v3, test_score_selection_v3 |
 | A6 | Simplicity |  splitter < 10K 参数；辅助损失是正则非新损失头 | test_h1ss_param_budget_v3 |
 | A7 | Multi-Resolution Coherence | 多分辨率一致性（h=2^k 块） | INVARIANTS §1.7 遗漏，此处补回；块尺寸 2 幂由 HMFT_BLOCK_SIZES 与 Hilbert 2 幂约束承载 |
 

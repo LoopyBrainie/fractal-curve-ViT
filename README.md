@@ -8,7 +8,7 @@ Runtime dependencies in `pyproject.toml` are Python `~=3.13.0`, `torch==2.12.1`,
 ## Subdirectories & System Boundaries
 - `src`: [./src/README.md](./src/README.md) - Source root containing the `fractal_curve_vit` package (`./src/fractal_curve_vit/README.md`), partitioned into:
   - `./src/fractal_curve_vit/core/README.md` - L1 Foundation (numerical constants, static Hilbert LUT, Hilbert curve bijections, `LevelsInfo`, `R12AuxLoss`, `SafeSoftplus`).
-  - `./src/fractal_curve_vit/models/README.md` - L2/L3/L4 model layers (`FractalCurveViT`, dual RoPE, manifold-native SDPA attention, H1SS and ablation-only H-Entmax splitters, `HilbertNativePatchEmbed`, `HilbertPatternEncoder`, `SwiGLUFFN`, `FractalTransformerBlock`, `AlphaModulator`).
+  - `./src/fractal_curve_vit/models/README.md` - L2/L3/L4 model layers (`FractalCurveViT`, `FractalViTConfig`, `QuadtreeCandidateGrid`, `RegionScorer`, `UniformGridGenerator`, dual RoPE, manifold-native SDPA attention, H1SS and ablation-only H-Entmax splitters, `HilbertNativePatchEmbed`, `HilbertPatternEncoder`, `SwiGLUFFN`, `FractalTransformerBlock`, `DropPath`, `AlphaModulator`).
   - `./src/fractal_curve_vit/utils/README.md` - Diagnostics, numerical guards, and dynamic-shape bucketing (`CLSAttentionTracker`, `GradientFlowMonitor`, `LazyDiagnostics`, `NaNGuard`, `ShapeStabilizer`).
 
 ## Global Invariants
@@ -21,8 +21,8 @@ Runtime dependencies in `pyproject.toml` are Python `~=3.13.0`, `torch==2.12.1`,
 ## Global Side Effects
 - `fractal_curve_vit.training.configure_cuda()` modifies global PyTorch CUDA/cuDNN backend flags (`allow_tf32`, `cudnn.benchmark`) when CUDA is available.
 - `core/numerical_stability.py` maintains a module-level mutable `_nan_fix_counter` dict; `core/constants.py` allocates module-level `NEXT_DIR_TABLE` and `GEOM_MAP_TABLE` tensors at import time.
-- `HilbertNativePatchEmbed`, `FractalCurveViT`, and `GradientFlowMonitor` register backward `nan_to_num` tensor hooks on trainable parameters; `DirectionAwareSubspacedRoPE` registers a forward hook for optional GPU diagnostic caching.
-- `CLSAttentionTracker`, `GradientFlowMonitor`, and `_EntmaxGradFirewall` mutate registered buffers in-place during recording/backward.
+- `HilbertNativePatchEmbed` and `FractalCurveViT` optionally register backward `nan_to_num` tensor hooks on trainable parameters when `enable_nan_grad_hooks=True` (default `False`); `GradientFlowMonitor` registers them when attached; `DirectionAwareSubspacedRoPE` registers a forward hook for optional GPU diagnostic caching.
+- `CLSAttentionTracker` and `GradientFlowMonitor` mutate registered buffers in-place during recording/backward; `_EntmaxGradFirewall` does so only when `enable_grad_firewall=True` (default `False`).
 
 ## System Verification
 - Run: `uv run pytest` (or `.venv/bin/pytest` if `uv` is not on `PATH`)
