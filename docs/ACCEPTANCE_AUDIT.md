@@ -14,7 +14,8 @@
 
 | 检查项 | 结果 |
 |---|---|
-| 全量 pytest (`.venv/bin/pytest -q`) | **437 passed, 4 skipped**（4 skip 为 V1 对照基线缺失 `core.shape_stabilizer` / `HilbertTopologyLUT`） |
+| 全量 pytest (`.venv/bin/pytest -q`) | **446 passed, 4 skipped**（4 skip 为 V1 对照基线缺失 `core.shape_stabilizer` / `HilbertTopologyLUT`） |
+| 三级变量规范门禁 (`test_variable_contract_gates.py`, `test_multires_contract_v3.py`) | **PASS**（Gate 1 签名黑名单、Gate 3 SSOT/`Final`/语义汇点、Gate 4 `override_*`、多分辨率与两轮 `torch.compile`） |
 | L3 图完整性审查 (`tests/review/L3_graph_integrity/verify_graph_breaks.py`) | **PASS**（exit 0，`graph_break_count == 0`） |
 | L2 形状稳定器同步审查 (`tests/review/L2_math_equivalence/verify_shape_stabilizer_sync.py`) | **PASS**（exit 0，热路径 `.item()`/`.tolist()` == 0） |
 | AST 层级单向 DAG 门禁 (`test_architecture_gates_v3.py`) | **PASS**（`core` → 无上层；`models` → `core`/`models`；`utils` → `core`/`utils`） |
@@ -23,34 +24,35 @@
 
 ---
 
-## 2. 24 个源码模块逐项验收矩阵
+## 2. 25 个源码模块逐项验收矩阵
 
 | 层级 | 模块 | 数学一致性 | 架构层级 | GPU 友好 / Dynamo | 状态 | 核心测试 |
 |---|---|---|---|---|---|---|
 | L4 入口 | `__init__.py` | 导出 `FractalCurveViT`, `TrainingStats` | PASS | PASS | PASS | `test_public_api_v3` |
-| L1 | `core/constants.py` | 全部边界常量、LUT（Klein-4 群性质）、`quadtree_node_count`/`compute_max_level`/`compute_k_bounds` | PASS | 静态 buffer，零 `lru_cache` | **PASS (已修复)** | `test_acceptance_l1_v3`, `test_k_bounds_v3`, `test_geom_order_v3` |
+| L1 | `core/constants.py` | 全部 T3 SSOT 边界与容量常量（`typing.Final[...]`）、LUT（Klein-4 群性质）、`quadtree_node_count`/`compute_max_level`/`compute_k_bounds` | PASS | 静态 buffer，零 `lru_cache` | **PASS (已修复)** | `test_acceptance_l1_v3`, `test_k_bounds_v3`, `test_geom_order_v3`, `test_variable_contract_gates` |
+| L1 | `core/contract.py` | 三级变量契约：`FractalViTConfig`（T1 + Gate 4 `override_*`）、`StaticModelSpec`/`RuntimeDepthSpec`（T2）、`derive_static_spec`/`derive_runtime_depth`/`validate_c4_divisibility` | PASS | 纯函数派生、0-D `torch.long` 张量、`breaks=0` | **PASS (新增)** | `test_variable_contract_gates`, `test_multires_contract_v3` |
 | L1 | `core/curve_hilbert.py` | 双射性、L1=1 ≤ √2 局部性、非 2 幂拒绝 | PASS | `breaks=0`, 零 sync | PASS | `test_curve_hilbert_v3`, `test_acceptance_l1_v3` |
 | L1 | `core/levels_info.py` | base-4 前缀整数、`normalize_hilbert_index ∈ [0,1)`、compile 维度恢复 | PASS | `breaks=0`, 零 sync | PASS | `test_hilbert_index_v3`, `test_levels_recovery_v3`, `test_acceptance_l1_v3` |
 | L1 | `core/measure_auxiliary_loss.py` | R12 §14.12：`L_tree` hinge² (`child-parent`)、`L_skew=KL(P‖Q)`、固定正 buffer `0.10/0.10`（`prior_type="uniform"`）、可微 `soft_depth_distribution` | PASS | 支持 `device` 直构、`breaks=0` | **PASS (已修复)** | `test_r12_aux_loss_v3`, `test_acceptance_l1_v3` |
 | L1 | `core/numerical_stability.py` | `SafeSoftplus` 上界 `15.0`、极端值/`+inf` 梯度有限、计数器隔离 | PASS | `clamp` 前置、`breaks=0` | **PASS (已修复)** | `test_safe_softplus_v3`, `test_nan_fix_counter_v3`, `test_acceptance_l1_v3` |
 | L2 | `models/alpha_modulator.py` | R7-A：`M = clamp(1+2tanh(α/2)(H/H_max−0.5), EPS, 2)·logit_scale` | PASS | `breaks=0`、BF16 安全 | **PASS (已修注释)** | `test_alpha_modulator_v3`, `test_acceptance_l2_splitters_v3` |
 | L2 | `models/fractal_path.py` | 四叉树位运算、坐标逆变换、翻转饱和语义、变深度 LCA | PASS | 零 sync、CLS 对称 | **PASS (已修复)** | `test_fractal_path_v3`, `test_coords_from_paths_v3`, `test_lca_bias_v3`, `test_acceptance_l2_attn_rope_v3` |
-| L2 | `models/fractal_rope.py` | C4 整除与偶子空间校验、格雷码相位、FP32 旋转 | PASS | `autocast(enabled=False)`、诊断去动态索引、`breaks=0` | **PASS (已修复)** | `test_fractal_rope_principle`, `test_cartesian_rope_v3`, `test_rotation_dtype_v3`, `test_acceptance_l2_attn_rope_v3` |
+| L2 | `models/fractal_rope.py` | 静态 `level_capacity`、C4 整除与偶子空间校验、格雷码相位、FP32 旋转 | PASS | `autocast(enabled=False)`、诊断去动态索引、`breaks=0` | **PASS (已修复)** | `test_fractal_rope_principle`, `test_cartesian_rope_v3`, `test_rotation_dtype_v3`, `test_acceptance_l2_attn_rope_v3` |
 | L2 | `models/hilbert_entmax.py` | 精确 Tsallis 1.5-entmax、单调/平移不变/单纯形/gradcheck、可选防火墙（默认 `enable_grad_firewall=False`） | PASS | `_EntmaxGradFirewall` 实现 `eval`+`train` **`breaks=0`** | **PASS (已修复)** | `test_entmax_v3`, `test_acceptance_l2_splitters_v3` |
 | L2 | `models/hilbert_splitter.py` | A1–A6 公理、Gumbel-STE、温度下界 `0.3`、双端 clamp `[EPS, 1-EPS]` | PASS | `select_topk_ste` 零 sync、`breaks=0` | **PASS (已修复)** | `test_hilbert_splitter_v3`, `test_gumbel_ste_v3`, `test_gumbel_eps_v3`, `test_h1ss_param_budget_v3`, `test_acceptance_l2_splitters_v3` |
-| L2 | `models/manifold_attention.py` | 1/4 物理 + 3/4 拓扑双 RoPE、SDPA、bool `-1e4` 与 float LCA 偏置叠加 | PASS | BF16 端到端通过、`contiguous()`、空序列安全、`breaks=0` | **PASS (已修复)** | `test_manifold_attention_v3`, `test_sdpa_attention_v3`, `test_attention_contiguous_v3`, `test_acceptance_l2_attn_rope_v3` |
-| L2 | `models/patch_embed.py` | SharedConv + 下采样 FPN（无死参数）+ batched `F.grid_sample`/遗留 FP32 ROI-Align + DAFM + C+ RoPE | PASS | 去 `.tolist()`/`torch.unique`、GPU 原生 `forward_tensors` 支持 `shared_features` 复用 | **PASS (已修复)** | `test_patch_embed_v3`, `test_fpn_pyramid_v3`, `test_interpolated_fpn_v3`, `test_dafm_modulation_v3`, `test_acceptance_l3_l4_model_v3` |
-| L2 | `models/quadtree_candidates.py` | `QuadtreeCandidateGrid`、`extract_candidate_features`、`RegionScorer(bias=False)`、`UniformGridGenerator` | PASS | 静态 `(gy, gx)` 非持久化 buffer、`2**cand_max_level <= min(H', W')` 校验、`breaks=0` | **PASS (新增)** | `test_quadtree_candidates_v3`, `test_training_loop_closure_v3` |
+| L2 | `models/manifold_attention.py` | 接收 `StaticModelSpec`；1/4 物理 + 3/4 拓扑双 RoPE、SDPA、bool `ATTENTION_MASK_FILL` 与 float LCA 偏置叠加 | PASS | BF16 端到端通过、`contiguous()`、空序列安全、`breaks=0` | **PASS (已修复)** | `test_manifold_attention_v3`, `test_sdpa_attention_v3`, `test_attention_contiguous_v3`, `test_acceptance_l2_attn_rope_v3` |
+| L2 | `models/patch_embed.py` | 接收 `(FractalViTConfig, StaticModelSpec)`；SharedConv + 下采样 FPN（无死参数）+ batched `F.grid_sample`/遗留 FP32 ROI-Align + DAFM + C+ RoPE | PASS | 去 `.tolist()`/`torch.unique`、GPU 原生 `forward_tensors` 支持 `shared_features` 与 0-D `ref_max_level` | **PASS (已修复)** | `test_patch_embed_v3`, `test_fpn_pyramid_v3`, `test_interpolated_fpn_v3`, `test_dafm_modulation_v3`, `test_acceptance_l3_l4_model_v3` |
+| L2 | `models/quadtree_candidates.py` | `QuadtreeCandidateGrid`（`max_capacity`/`level_capacity`）、`extract_candidate_features`、`RegionScorer(bias=False)`、`UniformGridGenerator` | PASS | 静态 `(gy, gx)` 非持久化 buffer、`2**max_capacity <= min(H', W')` 校验、`breaks=0` | **PASS (新增)** | `test_quadtree_candidates_v3`, `test_training_loop_closure_v3` |
 | L2 | `models/pattern_encoder.py` | 多尺度 `(3,7,15)` Hilbert 序 depthwise separable Conv1d + scale | PASS | `breaks=0`、零 sync、BF16 forward 安全 | PASS | `test_pattern_encoder_v3`, `test_pattern_plugin_v3`, `test_acceptance_l2_splitters_v3` |
-| L2 | `models/swiglu.py` | `align_up(hidden, 64)`、`W_out(SiLU(W_gate x) ⊙ W_value x)` | PASS | `breaks=0`、BF16 前反向安全 | PASS | `test_swiglu_v3`, `test_mlp_ratio_v3`, `test_acceptance_l2_splitters_v3` |
-| L3 | `models/transformer_block.py` | 注意力前 LN、FFN 自带 LN、深度 Sigmoid 残差门 | PASS | 空 `levels_info` 安全、BF16、`breaks=0` | **PASS (已修复)** | `test_transformer_block_v3`, `test_acceptance_l3_l4_model_v3` |
-| L4 | `models/fractal_vit.py` | 可学习 `cls_token`、R7-A 有效深度均值、FP32 LogitsClamp×M、`forward_scored` STE 连通 | PASS | 零 `split_results_from_mask` 同步、`breaks=0` | **PASS (已修复)** | `test_fractal_vit_v3`, `test_image_forward_v3`, `test_score_selection_v3`, `test_weighted_r7_integration_v3`, `test_default_model_v3`, `test_acceptance_l3_l4_model_v3` |
-| Utils | `utils/cls_attention.py` | `A_depth(d)` 与 `depth0_threshold=0.20` | PASS | 最新槽位、batch 均值、`.detach()` | **PASS (已修复)** | `test_cls_attention_v3`, `test_acceptance_utils_v3` |
-| Utils | `utils/gradient_monitor.py` | 无分支 `nan_to_num`、死节点 `<1e-8`、`GRAD_CLAMP_BOUND=20` | PASS | 0-numel 安全、设备对齐、零 `.item()` | **PASS (已修复)** | `test_gradient_monitor_v3`, `test_acceptance_utils_v3` |
+| L2 | `models/swiglu.py` | 构造期强制校验 `hidden_dim % TENSOR_CORE_ALIGNMENT == 0`、`W_out(SiLU(W_gate x) ⊙ W_value x)` | PASS | `breaks=0`、BF16 前反向安全 | **PASS (已修复)** | `test_swiglu_v3`, `test_mlp_ratio_v3`, `test_acceptance_l2_splitters_v3` |
+| L3 | `models/transformer_block.py` | 接收 `StaticModelSpec`；注意力前 LN、FFN 自带 LN、深度 Sigmoid 残差门 | PASS | 空 `levels_info` 安全、BF16、`breaks=0` | **PASS (已修复)** | `test_transformer_block_v3`, `test_acceptance_l3_l4_model_v3` |
+| L4 | `models/fractal_vit.py` | `FractalCurveViT(config: FractalViTConfig)` 自持 `patch_embed`；`RuntimeDepthSpec` 动态掩码、可学习 `cls_token`、R7-A 有效深度均值、FP32 LogitsClamp×M | PASS | 零 `split_results_from_mask` 同步、`breaks=0` | **PASS (已修复)** | `test_fractal_vit_v3`, `test_image_forward_v3`, `test_score_selection_v3`, `test_weighted_r7_integration_v3`, `test_default_model_v3`, `test_acceptance_l3_l4_model_v3`, `test_multires_contract_v3` |
+| Utils | `utils/cls_attention.py` | `A_depth(d)` 与 `core/constants.py:DEPTH0_THRESHOLD=0.20` | PASS | 最新槽位、batch 均值、`.detach()` | **PASS (已修复)** | `test_cls_attention_v3`, `test_acceptance_utils_v3` |
+| Utils | `utils/gradient_monitor.py` | 无分支 `nan_to_num`、死节点 `<DEAD_GRAD_NORM`、`GRAD_CLAMP_BOUND=20` | PASS | 0-numel 安全、设备对齐、零 `.item()` | **PASS (已修复)** | `test_gradient_monitor_v3`, `test_acceptance_utils_v3` |
 | Utils | `utils/lazy_diagnostics.py` | 惰性填充、零构造期 sync | PASS | `self._filled is False` 修复空 dict 重复触发 | **PASS (已修复)** | `test_acceptance_utils_v3` |
 | Utils | `utils/nan_guard.py` | loss/grad 有限性检查与 skip 决策 | PASS | 健康步批量 `stack+all`（41→2 次 sync） | **PASS (已修复)** | `test_nan_guard_v3`, `test_acceptance_utils_v3` |
-| Utils | `utils/shape_stabilizer.py` | `{128,256,512,1024,2048,4096,8192}` 固定桶 | PASS | `pad_coordinates` 保持输入 dtype、`breaks=0` | **PASS (已修复)** | `test_shape_buckets_v3`, `test_acceptance_utils_v3` |
-| Train | `training.py` | `GradScaler(2048, 500, 0.5)`、CUDA TF32/benchmark、`build_param_groups` 与 FP32 损失/NaNGuard/温度退火 `train_step` | PASS | 无 CUDA 时安全 no-op | **PASS (已扩展)** | `test_cuda_config_v3`, `test_training_numerics_v3`, `test_training_loop_closure_v3`, `test_acceptance_utils_v3` |
+| Utils | `utils/shape_stabilizer.py` | 引用 `core/constants.py:SHAPE_*_BUCKETS` (`{128..8192}`) | PASS | `pad_coordinates` 保持输入 dtype、`breaks=0` | **PASS (已修复)** | `test_shape_buckets_v3`, `test_acceptance_utils_v3` |
+| Train | `training.py` | 引用 `GRAD_SCALER_*` 构造 `GradScaler(2048, 500, 0.5)`、CUDA TF32/benchmark、`build_param_groups` 与 FP32 损失/NaNGuard/温度退火 `train_step` | PASS | 无 CUDA 时安全 no-op | **PASS (已扩展)** | `test_cuda_config_v3`, `test_training_numerics_v3`, `test_training_loop_closure_v3`, `test_acceptance_utils_v3` |
 
 ---
 
