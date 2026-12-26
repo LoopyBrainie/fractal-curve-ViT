@@ -21,7 +21,7 @@ Diagnostic, numerical-guard, and dynamic-shape utility layer for `fractal_curve_
 
 ## Side Effects
 - `[cls_attention.py:CLSAttentionTracker.record]` mutates ring buffers `depth0_history`, `all_depths_history`, increments `history_count`, assigns `self._latest`, and resets `_filled` / `diagnostics._filled` to `False`; `_fill_lazy_diagnostics` writes the dict to both `target._filled` and `self._filled`.
-- `[gradient_monitor.py:GradientFlowMonitor]` registers/removes backward hooks (`sanitize_grad`) on trainable `model.parameters()` via `attach()`/`close()` (called automatically from `__init__` when `enabled=True`); `record()` mutates ring buffers and counters.
+- `[gradient_monitor.py:GradientFlowMonitor]` registers/removes backward hooks (`sanitize_grad`) on trainable `model.parameters()` via `attach()`/`close()` only when `enabled=True` and `attach_sanitize_hooks=True` (default `False`, read-only observation); `record()` mutates ring buffers and counters.
 - `[lazy_diagnostics.py:LazyDiagnostics._ensure_filled]` delegates to `self._model._fill_lazy_diagnostics(self)` on first access via any dunder/dict view method.
 - `[nan_guard.py:NaNGuard.is_healthy]` increments `step_count` and issue counters (`issue_count`, `nan_count`, `inf_count`) and executes `.item()` host sync on `isfinite`/`isnan`/`isinf`.
 - `[shape_stabilizer.py:ShapeStabilizer.extra_repr]` calls `.tolist()` on `low_freq_buckets` and `high_freq_buckets` (host sync if non-CPU).

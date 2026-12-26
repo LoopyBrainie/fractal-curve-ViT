@@ -21,7 +21,7 @@
 | A2 | Determinism | hard=True 完全确定，Gumbel 仅训练态 | test_gumbel_ste_v3 |
 | A3 | Gradient | Gumbel-STE 直通：forward=hard, backward=soft | test_gumbel_ste_v3 |
 | A4 | Tree | 树一致性软约束（R12 L_tree hinge²） | test_r12_aux_loss_v3 |
-| A5 | Consistency | 默认下限 `HMFT_K_HARD_GLOBAL_POOL=8`；`core/contract.py:derive_static_spec` 默认按 `K_COVERAGE_BASE=0.25` 派生 `static_k`（`[1, 4]` 下 `num_candidates_cap=340` → `static_k=85`）；显式 `override_num_tokens_k` 在构造期强制校验 `[min(K_MIN_HARD_LIMIT, num_candidates_cap), min(K_MAX_HARD_LIMIT, num_candidates_cap)]` | test_hilbert_splitter_v3, test_score_selection_v3, test_variable_contract_gates |
+| A5 | Consistency | 默认下限 `HMFT_K_HARD_GLOBAL_POOL=8`；`core/contract.py:derive_static_spec` 默认按 `min(K_DEFAULT_CAP=64, int(N_cap * K_COVERAGE_BASE))` 派生 `static_k`（`[1, 4]` 下 `num_candidates_cap=340` → `static_k=64`）；显式 `override_num_tokens_k` 在构造期强制校验 `[min(K_MIN_HARD_LIMIT, num_candidates_cap), min(K_MAX_HARD_LIMIT, num_candidates_cap)]` | test_hilbert_splitter_v3, test_score_selection_v3, test_variable_contract_gates |
 | A6 | Simplicity |  splitter < 10K 参数；辅助损失是正则非新损失头 | test_h1ss_param_budget_v3 |
 | A7 | Multi-Resolution Coherence | 多分辨率一致性（h=2^k 块） | INVARIANTS §1.7 遗漏，此处补回；块尺寸 2 幂由 HMFT_BLOCK_SIZES 与 Hilbert 2 幂约束承载 |
 

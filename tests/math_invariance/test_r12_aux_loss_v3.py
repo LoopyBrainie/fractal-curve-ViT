@@ -91,3 +91,11 @@ def test_total_is_weighted_sum_and_soft_depth_is_differentiable() -> None:
     assert parent.grad is not None and torch.isfinite(parent.grad).all()
     assert child.grad is not None and torch.isfinite(child.grad).all()
     assert soft_probs.grad is not None and soft_probs.grad.abs().sum() > 0
+
+
+def test_l_tree_empty_edges_returns_zero() -> None:
+    loss = R12AuxLoss()
+    empty = torch.empty(2, 0)
+    out = loss.compute_l_tree(empty, empty, edge_mask=None)
+    assert torch.isfinite(out)
+    assert out.item() == 0.0

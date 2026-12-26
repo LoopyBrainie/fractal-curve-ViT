@@ -25,7 +25,7 @@ def test_identity_kernel_leaves_scores_unchanged() -> None:
     smoother = HilbertScoreSmoother()
     weight = smoother.conv.weight.detach().reshape(-1)
     torch.testing.assert_close(weight, torch.tensor([0.0, 0.0, 1.0, 0.0, 0.0]))
-    assert float(smoother.conv.bias.detach()) == 0.0
+    assert smoother.conv.bias is None
     scores = torch.tensor([[1.5, -2.0, 0.25, 4.0, 0.0, 3.0]])
     torch.testing.assert_close(smoother(scores), scores, atol=1e-6, rtol=1e-6)
 
@@ -65,3 +65,32 @@ def test_logit_scale_starts_at_one() -> None:
 def test_quota_constants_match_axiom_a4() -> None:
     assert LEARNABLE_QUOTA_ENABLED is True
     assert QUOTA_ENTROPY_WEIGHT == 0.1
+
+
+def test_temperature_buffer_persistent_and_edge_valid_masks() -> None:
+    from fractal_curve_vit.models.hilbert_splitter import _gumbel_ste_with_probs
+
+    splitter = HilbertOptimalSplitter(k=HMFT_K_HARD_GLOBAL_POOL)
+    assert "temperature" in splitter.state_dict()
+    ret = splitter.set_temperature(torch.tensor(0.45, dtype=torch.float64))
+    assert ret is splitter.temperature
+    assert splitter.temperature.dtype == torch.float32
+    torch.testing.assert_close(splitter.temperature, torch.tensor(0.45))
+    splitter.set_temperature(0.1)
+    torch.testing.assert_close(splitter.temperature, torch.tensor(0.3))
+
+    # k_eff >= n_cand with valid_mask still gives finite non-zero gradients
+    logits = torch.randn(1, 6, requires_grad=True)
+    valid = torch.tensor([[True, True, True, True, False, False]])
+    mask_ste, _, soft = _gumbel_ste_with_probs(logits, k=8, tau=0.5, hard=True, valid_mask=valid)
+    assert soft[0, 4:].abs().max().item() == 0.0
+    assert mask_ste[0, 4:].abs().max().item() == 0.0
+    (mask_ste * torch.arange(6, dtype=torch.float32)).sum().backward()
+    assert logits.grad is not None and logits.grad[0, :4].abs().sum() > 0
+
+    # n_valid == 0 returns exact zeros
+    z_mask, _, z_soft = _gumbel_ste_with_probs(
+        logits.detach(), k=4, tau=0.5, hard=True, valid_mask=torch.zeros_like(valid)
+    )
+    assert torch.equal(z_mask, torch.zeros_like(logits))
+    assert torch.equal(z_soft, torch.zeros_like(logits))

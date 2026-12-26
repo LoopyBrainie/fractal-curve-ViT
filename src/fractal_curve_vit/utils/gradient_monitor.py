@@ -21,11 +21,19 @@ def sanitize_grad(grad: torch.Tensor) -> torch.Tensor:
 class GradientFlowMonitor(nn.Module):
     """记录参数梯度的范数、峰值和死节点次数。"""
 
-    def __init__(self, model: nn.Module, enabled: bool = True, capacity: int = 64) -> None:
+    def __init__(
+        self,
+        model: nn.Module,
+        enabled: bool = True,
+        capacity: int = 64,
+        *,
+        attach_sanitize_hooks: bool = False,
+    ) -> None:
         super().__init__()
         self.model = model
         self.enabled = enabled
         self.capacity = capacity
+        self.attach_sanitize_hooks = attach_sanitize_hooks
         self._hooks: list[torch.utils.hooks.RemovableHandle] = []
         first_param = next(model.parameters(), None)
         buf_device = first_param.device if first_param is not None else None
@@ -33,12 +41,12 @@ class GradientFlowMonitor(nn.Module):
         self.register_buffer("grad_max_history", torch.zeros(capacity, device=buf_device))
         self.register_buffer("grad_zero_count", torch.zeros((), dtype=torch.long, device=buf_device))
         self.register_buffer("total_samples", torch.zeros((), dtype=torch.long, device=buf_device))
-        if enabled:
+        if enabled and attach_sanitize_hooks:
             self.attach()
 
     def attach(self) -> None:
         self.close()
-        if not self.enabled:
+        if not (self.enabled and self.attach_sanitize_hooks):
             return
         for parameter in self.model.parameters():
             if parameter.requires_grad:

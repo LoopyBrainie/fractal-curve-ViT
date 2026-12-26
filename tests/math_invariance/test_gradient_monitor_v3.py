@@ -54,13 +54,30 @@ def test_hook_sanitizes_and_does_not_stack() -> None:
             return (self.p * value).sum()
 
     module = Tiny()
-    monitor = GradientFlowMonitor(module, enabled=True)
+    monitor = GradientFlowMonitor(module, enabled=True, attach_sanitize_hooks=True)
     first = len(monitor._hooks)
     monitor.attach()
     assert len(monitor._hooks) == first
     value = torch.tensor([2.0, float("nan"), float("inf"), float("-inf")])
     module(value).backward()
     torch.testing.assert_close(module.p.grad, torch.tensor([2.0, 0.0, 1.0, -1.0]))
+
+
+def test_default_monitor_is_readonly_and_does_not_mask_nan() -> None:
+    class Tiny(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.p = nn.Parameter(torch.ones(3))
+
+        def forward(self, value: torch.Tensor) -> torch.Tensor:
+            return (self.p * value).sum()
+
+    module = Tiny()
+    monitor = GradientFlowMonitor(module, enabled=True)
+    assert len(monitor._hooks) == 0
+    value = torch.tensor([1.0, float("nan"), 2.0])
+    module(value).backward()
+    assert torch.isnan(module.p.grad[1])
 
 
 def test_finite_grad_is_clamped_to_bound() -> None:

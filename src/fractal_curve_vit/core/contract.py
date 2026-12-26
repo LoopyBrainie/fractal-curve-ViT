@@ -20,6 +20,7 @@ from fractal_curve_vit.core.constants import (
     GELU_MLP_RATIO,
     HMFT_MIN_IMAGE_SIZE,
     K_COVERAGE_BASE,
+    K_DEFAULT_CAP,
     K_MAX_HARD_LIMIT,
     K_MIN_HARD_LIMIT,
     MAX_LEVEL_CAPACITY,
@@ -276,9 +277,10 @@ def derive_static_spec(config: FractalViTConfig) -> StaticModelSpec:
             1 << (2 * lv) for lv in range(cand_min, cand_max_capacity + 1)
         )
         if config.override_num_tokens_k is None:
+            raw_k = int(num_candidates_cap * K_COVERAGE_BASE)
             static_k = max(
                 min(K_MIN_HARD_LIMIT, num_candidates_cap),
-                min(K_MAX_HARD_LIMIT, int(num_candidates_cap * K_COVERAGE_BASE)),
+                min(K_DEFAULT_CAP, raw_k),
             )
         else:
             k_min = min(K_MIN_HARD_LIMIT, num_candidates_cap)
@@ -300,6 +302,15 @@ def derive_static_spec(config: FractalViTConfig) -> StaticModelSpec:
             config.drop_path_rate * i / (config.depth - 1) for i in range(config.depth)
         )
 
+    if config.splitter_type == "uniform":
+        fpn_levels = 1
+    else:
+        fpn_levels = min(
+            config.conv_layers,
+            FPN_MAX_LEVELS,
+            cand_max_capacity - cand_min + 1,
+        )
+
     return StaticModelSpec(
         level_capacity=level_cap,
         phys_dim=phys_dim,
@@ -307,7 +318,7 @@ def derive_static_spec(config: FractalViTConfig) -> StaticModelSpec:
         dim_per_subspace=dim_per_subspace,
         embed_phys_dim=embed_phys_dim,
         mlp_dim=mlp_dim,
-        fpn_levels=min(config.conv_layers, FPN_MAX_LEVELS),
+        fpn_levels=fpn_levels,
         cand_min_level=cand_min,
         cand_max_capacity=cand_max_capacity,
         uniform_grid_level=uniform_grid_level,

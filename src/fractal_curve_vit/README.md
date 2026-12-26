@@ -8,7 +8,10 @@ Top-level Python package for the reconstructed FractalCurveViT architecture. Exp
 - `[training.py:fractal_grad_scaler]` `(enabled: bool = True, device: str | None = None) -> torch.amp.GradScaler | None` (reads `GRAD_SCALER_INIT_SCALE`, `GRAD_SCALER_GROWTH_INTERVAL`, `GRAD_SCALER_BACKOFF_FACTOR` from `core/constants.py`).
 - `[training.py:configure_cuda]` `() -> None`.
 - `[training.py:build_param_groups]` `(model: nn.Module, weight_decay: float = 0.05) -> list[dict[str, Any]]` (decay / no_decay split; skips `requires_grad=False`).
-- `[training.py:train_step]` `(model, optimizer, images, targets, *, criterion=F.cross_entropy, aux_loss=None, scaler=None, nan_guard=None, amp_dtype=None, progress=0.0, current_lr=GRAD_CLIP_BASE_LR, base_lr=GRAD_CLIP_BASE_LR) -> dict[str, float | bool]` (returns keys `loss`, `task_loss`, `aux_loss`, `grad_norm`, `skipped`, `temperature`).
+- `[training.py:build_warmup_cosine_scheduler]` `(optimizer, total_steps, warmup_steps=0, min_lr_ratio=0.01) -> LambdaLR`.
+- `[training.py:train_step]` `(model, optimizer, images, targets, *, criterion=F.cross_entropy, aux_loss=None, scaler=None, nan_guard=None, amp_dtype=None, progress=0.0, current_lr=None, base_lr=GRAD_CLIP_BASE_LR) -> dict[str, float | bool]` (unwraps DDP/`torch.compile`, reads LR from optimizer when `current_lr is None`, rejects `enable_nan_grad_hooks=True` with `NaNGuard`, updates persistent 0-D `temperature` buffer in-place, calls `model(images)`).
+- `[training.py:eval_step]` `(model, images, targets, *, criterion=F.cross_entropy, amp_dtype=None) -> dict[str, Any]` (restores `model.training` in `try/finally`, returns rank-local `loss`/`top1`/`top5`/`depth_distribution` via `batch_depth_distribution`).
+- `[training.py:save_checkpoint]` / `[training.py:load_checkpoint]` (pure tensor/primitive dicts, `weights_only=True`, `config=dataclasses.asdict(...)`).
 - Subdirectories:
   - `./core/README.md` — L1 Foundation T3 constants, three-tier contract (`core/contract.py`), static Hilbert LUT, Hilbert curve bijections, `LevelsInfo`, `R12AuxLoss`, and `SafeSoftplus`.
   - `./models/README.md` — L2/L3/L4 modules (`FractalCurveViT`, `ManifoldNativeAttention`, dual RoPE, H1SS/H-Entmax splitters, `HilbertNativePatchEmbed`, `HilbertPatternEncoder`, `SwiGLUFFN`, `FractalTransformerBlock`, `AlphaModulator`).

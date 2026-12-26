@@ -156,7 +156,7 @@ class RegionScorer(nn.Module):
             )
         self.min_level = min_level
         self.max_capacity = max_capacity
-        self.norm = nn.LayerNorm(dim)
+        self.norm = nn.LayerNorm(dim, bias=False)
         self.proj = nn.Linear(dim, 1, bias=False)
         self.depth_bias = nn.Embedding(max_capacity - min_level + 1, 1)
         nn.init.zeros_(self.depth_bias.weight)

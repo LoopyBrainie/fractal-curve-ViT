@@ -139,6 +139,8 @@ class R12AuxLoss(nn.Module):
         )
         sq = violation.pow(2)
         if edge_mask is None:
+            if sq.numel() == 0:
+                return sq.new_zeros(())
             return sq.mean()
         mask = edge_mask.to(device=sq.device, dtype=torch.float32)
         if mask.ndim == 1 and sq.ndim == 2:

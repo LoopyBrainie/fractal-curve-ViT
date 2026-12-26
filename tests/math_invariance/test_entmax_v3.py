@@ -85,7 +85,6 @@ def test_splitter_is_projection_plus_complexity_then_topk() -> None:
     splitter = HilbertOrderedEntmaxSplitter(dim=1)
     with torch.no_grad():
         splitter.feature_proj.weight.copy_(torch.eye(1))
-        splitter.feature_proj.bias.zero_()
         splitter.complexity.depthwise.weight.zero_()
         splitter.complexity.pointwise.weight.zero_()
     features = torch.tensor([2.0, 0.0, 0.0, -1.0]).view(1, 4, 1)
@@ -105,7 +104,6 @@ def test_score_grad_firewall_is_unconditional() -> None:
     splitter = HilbertOrderedEntmaxSplitter(dim=1, enable_grad_firewall=True)
     with torch.no_grad():
         splitter.feature_proj.weight.copy_(torch.eye(1))
-        splitter.feature_proj.bias.zero_()
         splitter.complexity.depthwise.weight.zero_()
         splitter.complexity.pointwise.weight.zero_()
     features = torch.tensor([0.2, -0.1, 0.05]).view(1, 3, 1)
@@ -132,3 +130,51 @@ def test_score_grad_firewall_is_unconditional() -> None:
     assert ".item()" not in source
     assert "@torch._dynamo.disable" not in source
     assert "print(" not in source
+
+
+def test_entmax15_valid_mask_blocks_clamp_leakage_and_raw_scores_scale() -> None:
+    logits_clean = torch.tensor([[1.0, 0.2, -0.5, 0.0, 0.0]])
+    logits_poison = torch.tensor([[1.0, 0.2, -0.5, 1e3, -1e3]])
+    valid = torch.tensor([[True, True, True, False, False]])
+    out_clean = entmax_1_5(logits_clean, dim=-1, valid_mask=valid)
+    out_poison = entmax_1_5(logits_poison, dim=-1, valid_mask=valid)
+    torch.testing.assert_close(out_clean, out_poison)
+    assert out_clean[0, 3:].abs().max().item() == 0.0
+    torch.testing.assert_close(out_clean[0, :3].sum(), torch.tensor(1.0), atol=1e-5, rtol=1e-5)
+
+    # All-invalid row stays finite zeros
+    zero_out = entmax_1_5(logits_poison, dim=-1, valid_mask=torch.zeros_like(valid))
+    assert torch.equal(zero_out, torch.zeros_like(logits_poison))
+
+    # 4-tuple return + forward() mask isolation + raw_scores L_tree magnitude
+    from fractal_curve_vit.core.measure_auxiliary_loss import R12AuxLoss
+
+    torch.manual_seed(0)
+    splitter = HilbertOrderedEntmaxSplitter(dim=8)
+    features = torch.randn(2, 12, 8)
+    poisoned = features.clone()
+    valid_cand = torch.tensor([True] * 8 + [False] * 4)
+    poisoned[:, ~valid_cand, :] = 1e3
+    order = torch.arange(12).expand(2, -1)
+    depths = torch.ones(2, 12, dtype=torch.long)
+
+    m1, sel1, sp1, raw1 = splitter.select_topk_ste_with_probs(
+        features, order, depths, k=4, valid_mask=valid_cand
+    )
+    m2, sel2, sp2, raw2 = splitter.select_topk_ste_with_probs(
+        poisoned, order, depths, k=4, valid_mask=valid_cand
+    )
+    assert torch.equal(m1[:, valid_cand], m2[:, valid_cand])
+    assert torch.equal(sel1, sel2)
+    assert (sp1[:, valid_cand] - sp2[:, valid_cand]).abs().max().item() == 0.0
+    assert (raw1[:, valid_cand] - raw2[:, valid_cand]).abs().max().item() == 0.0
+    assert sp1[:, ~valid_cand].abs().max().item() == 0.0
+
+    fm1, fs1 = splitter(features, order, depths, k=4, valid_mask=valid_cand)
+    fm2, fs2 = splitter(poisoned, order, depths, k=4, valid_mask=valid_cand)
+    assert torch.equal(fm1, fm2)
+    assert (fs1[:, valid_cand] - fs2[:, valid_cand]).abs().max().item() == 0.0
+
+    l_tree = R12AuxLoss().compute_l_tree(raw1[:, :4], raw1[:, 4:8])
+    assert torch.isfinite(l_tree)
+    assert l_tree.item() > 1e-3

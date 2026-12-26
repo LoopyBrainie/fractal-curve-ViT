@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from torch import nn
@@ -26,6 +26,7 @@ from fractal_curve_vit.core.constants import (
     HMFT_MIN_IMAGE_SIZE,
     LOGIT_CLAMP_BOUND,
     PROB_EPSILON,
+    compute_max_level,
 )
 from fractal_curve_vit.core.contract import (
     FractalViTConfig,
@@ -38,7 +39,11 @@ from fractal_curve_vit.core.contract import (
 )
 from fractal_curve_vit.core.levels_info import LevelsInfo, hilbert_index
 from fractal_curve_vit.models.alpha_modulator import AlphaModulator
-from fractal_curve_vit.models.fractal_path import hilbert_order_from_boxes, lca_attention_bias
+from fractal_curve_vit.models.fractal_path import (
+    compact_valid_order,
+    hilbert_order_from_boxes,
+    lca_attention_bias,
+)
 from fractal_curve_vit.models.hilbert_entmax import HilbertOrderedEntmaxSplitter
 from fractal_curve_vit.models.hilbert_splitter import HilbertOptimalSplitter
 from fractal_curve_vit.models.manifold_attention import attention_mask_from_depths
@@ -65,6 +70,7 @@ class TrainingStats:
     transformer_tokens: torch.Tensor
     shared_features: torch.Tensor | None = None
     auxiliary_outputs: dict | None = None
+    selected_depths: torch.Tensor | None = None
 
 
 class LogitsClamp(nn.Module):
@@ -137,8 +143,10 @@ class FractalCurveViT(nn.Module):
         self.use_value_ste_gate = config.use_value_ste_gate
         self.enable_nan_grad_hooks = config.enable_nan_grad_hooks
 
-        # 独占构造并持有 HilbertNativePatchEmbed
-        self.patch_embed = HilbertNativePatchEmbed(config, static_spec)
+        # 独占构造并持有 HilbertNativePatchEmbed（统一由主模型管理 NaN hooks，避免重复挂载）
+        self.patch_embed = HilbertNativePatchEmbed(
+            replace(config, enable_nan_grad_hooks=False), static_spec
+        )
 
         self.cls_token = nn.Parameter(torch.empty(1, 1, config.dim))
         nn.init.normal_(self.cls_token, std=EMBEDDING_INIT_STD)
@@ -222,6 +230,35 @@ class FractalCurveViT(nn.Module):
 
     def forward(
         self,
+        x: torch.Tensor,
+        levels_info: object | None = None,
+        attention_mask: torch.Tensor | None = None,
+        split_probs: torch.Tensor | None = None,
+        value_ste_gate: torch.Tensor | None = None,
+        h_max: float | torch.Tensor | None = None,
+        *,
+        hard: bool | None = None,
+    ) -> TrainingStats:
+        """按静态张量秩分发：4D 图像走 ``forward_image_adaptive``，3D token 走 ``forward_tokens``。"""
+        if x.ndim == 4:
+            if levels_info is not None:
+                raise ValueError("4D image forward does not accept levels_info")
+            return self.forward_image_adaptive(x, hard=hard)
+        if x.ndim == 3:
+            if levels_info is None:
+                raise ValueError("3D token forward requires levels_info")
+            return self.forward_tokens(
+                x,
+                levels_info,
+                attention_mask=attention_mask,
+                split_probs=split_probs,
+                value_ste_gate=value_ste_gate,
+                h_max=h_max,
+            )
+        raise ValueError(f"Expected 3D tokens or 4D images, got {x.ndim}D tensor")
+
+    def forward_tokens(
+        self,
         tokens: torch.Tensor,
         levels_info: object,
         attention_mask: torch.Tensor | None = None,
@@ -243,10 +280,7 @@ class FractalCurveViT(nn.Module):
             patch_depths = depths[:, 1:]
             patch_valid = patch_depths >= 0
             h_idx = hilbert_index(patch_paths, patch_depths)
-            h_idx = torch.where(
-                patch_valid, h_idx, torch.full_like(h_idx, torch.iinfo(torch.long).max)
-            )
-            order = torch.argsort(h_idx, dim=-1, stable=True)
+            order = compact_valid_order(h_idx, patch_valid)
             valid_f = patch_valid.to(dtype=patch_hidden.dtype).unsqueeze(-1)
             patch_out = patch_hidden + self.pattern_encoder(patch_hidden * valid_f, order) * valid_f
             hidden = torch.cat((hidden[:, :1], patch_out), dim=1)
@@ -310,12 +344,17 @@ class FractalCurveViT(nn.Module):
 
     def forward_image(self, images: torch.Tensor, split_results: list[object]) -> TrainingStats:
         """遗留 Python ``split_results`` 入口。"""
-        self._check_min_image_size(images)
-        embedded = self.patch_embed(images, split_results)
+        height, width = self._check_min_image_size(images)
+        runtime = derive_runtime_depth(
+            height, width, self.config.base_patch_size, self.static_spec, images.device
+        )
+        embedded = self.patch_embed(
+            images, split_results, ref_max_level=runtime.active_max_t
+        )
         levels = LevelsInfo(embedded.levels_info, self.level_capacity)
         mask = attention_mask_from_depths(levels.depths)
         tokens = self._inject_cls(embedded.tokens)
-        stats = self.forward(tokens, levels, mask, h_max=float(self.level_capacity))
+        stats = self.forward_tokens(tokens, levels, mask, h_max=runtime.active_max_t)
         stats.shared_features = embedded.shared_features
         return stats
 
@@ -330,6 +369,9 @@ class FractalCurveViT(nn.Module):
     ) -> TrainingStats:
         """GPU 原生候选选择 + 双路 STE（乘法 + Value 流层缩放门），零 host 同步。"""
         height, width = self._check_min_image_size(images)
+        runtime = derive_runtime_depth(
+            height, width, self.config.base_patch_size, self.static_spec, images.device
+        )
         if not isinstance(self.candidate_splitter, HilbertOptimalSplitter):
             raise RuntimeError("forward_scored requires splitter_type='h1ss'")
         if boxes.ndim == 2:
@@ -357,7 +399,9 @@ class FractalCurveViT(nn.Module):
         sel_ste = mask_ste.gather(1, selected)
         sel_soft = soft_probs.gather(1, selected)
 
-        embedded = self.patch_embed.forward_tensors(images, sel_boxes, sel_depths)
+        embedded = self.patch_embed.forward_tensors(
+            images, sel_boxes, sel_depths, ref_max_level=runtime.active_max_t
+        )
         tokens = self._inject_cls(embedded.tokens)
         tokens = torch.cat(
             [tokens[:, 0:1], tokens[:, 1:] * sel_ste.unsqueeze(-1).to(dtype=tokens.dtype)],
@@ -371,15 +415,16 @@ class FractalCurveViT(nn.Module):
             if (self.use_value_ste_gate and self.depth > 0)
             else None
         )
-        stats = self.forward(
+        stats = self.forward_tokens(
             tokens,
             levels,
             mask,
             split_probs=split_probs,
             value_ste_gate=value_ste_gate,
-            h_max=float(self.level_capacity),
+            h_max=runtime.active_max_t,
         )
         stats.shared_features = embedded.shared_features
+        stats.selected_depths = sel_depths
         return stats
 
     def forward_image_adaptive(
@@ -390,6 +435,21 @@ class FractalCurveViT(nn.Module):
         """端到端图像主入口：动态派生 ``L_img`` + 静态满容量候选池 + 纯张量掩码。"""
         batch = images.shape[0]
         height, width = int(images.shape[-2]), int(images.shape[-1])
+        if self.splitter_type == "uniform" and self.static_spec.uniform_grid_level is not None:
+            l_img_val = min(
+                self.level_capacity,
+                compute_max_level(
+                    (height, width),
+                    self.config.base_patch_size,
+                    max_level_limit=self.level_capacity,
+                ),
+            )
+            if self.static_spec.uniform_grid_level > l_img_val:
+                raise ValueError(
+                    f"uniform_grid_level={self.static_spec.uniform_grid_level} exceeds image max "
+                    f"level {l_img_val} for input {(height, width)}; set "
+                    f"override_uniform_grid_level <= {l_img_val}"
+                )
         runtime = derive_runtime_depth(
             height, width, self.config.base_patch_size, self.static_spec, images.device
         )
@@ -437,14 +497,16 @@ class FractalCurveViT(nn.Module):
                 candidate_scores_out = raw_scores
             else:  # entmax
                 assert isinstance(self.candidate_splitter, HilbertOrderedEntmaxSplitter)
-                mask_ste, selected, soft_probs = self.candidate_splitter.select_topk_ste_with_probs(
-                    cand_feats,
-                    hilbert_order_b,
-                    cand_depths_b,
-                    self.static_k,
-                    valid_mask=active_cand_mask,
+                mask_ste, selected, soft_probs, raw_scores = (
+                    self.candidate_splitter.select_topk_ste_with_probs(
+                        cand_feats,
+                        hilbert_order_b,
+                        cand_depths_b,
+                        self.static_k,
+                        valid_mask=active_cand_mask,
+                    )
                 )
-                candidate_scores_out = soft_probs
+                candidate_scores_out = raw_scores
 
             sel_valid = active_cand_mask.unsqueeze(0).expand(batch, -1).gather(1, selected)
             sel_boxes = cand_boxes.gather(1, selected.unsqueeze(-1).expand(-1, -1, 4))
@@ -498,7 +560,7 @@ class FractalCurveViT(nn.Module):
         levels = LevelsInfo(embedded.levels_info, self.level_capacity)
         mask = attention_mask_from_depths(levels.depths)
         split_probs = sel_soft if (self.pool == "weighted" and sel_soft is not None) else None
-        stats = self.forward(
+        stats = self.forward_tokens(
             tokens,
             levels,
             mask,
@@ -508,6 +570,7 @@ class FractalCurveViT(nn.Module):
         )
         stats.shared_features = shared_features
         stats.auxiliary_outputs = auxiliary_outputs
+        stats.selected_depths = sel_depths
         return stats
 
 

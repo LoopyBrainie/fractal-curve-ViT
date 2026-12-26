@@ -207,6 +207,9 @@ K_ADAPTIVE_REFERENCE_SIZE: Final[int] = 224
 #: K 绝对下限（保证 Hilbert 局部性）
 K_MIN_HARD_LIMIT: Final[int] = 8
 
+#: 默认 static_k 派生上限（2 的幂，保证 32×32 下 static_k < N_valid=84）
+K_DEFAULT_CAP: Final[int] = 64
+
 #: K 显存硬上限（防止 OOM）
 K_MAX_HARD_LIMIT: Final[int] = 8192
 
@@ -453,6 +456,7 @@ __all__ = [
     "K_COVERAGE_MAX_HARD",
     "K_ADAPTIVE_REFERENCE_SIZE",
     "K_MIN_HARD_LIMIT",
+    "K_DEFAULT_CAP",
     "K_MAX_HARD_LIMIT",
     "SHAPE_LOW_FREQ_BUCKETS",
     "SHAPE_HIGH_FREQ_BUCKETS",

@@ -156,7 +156,13 @@ class HilbertNativePatchEmbed(nn.Module):
 
         layers.extend(
             [
-                nn.Conv2d(in_ch, out_ch, kernel_size=base_patch_size, stride=base_patch_size),
+                nn.Conv2d(
+                    in_ch,
+                    out_ch,
+                    kernel_size=base_patch_size,
+                    stride=base_patch_size,
+                    bias=not use_batch_norm,
+                ),
                 nn.BatchNorm2d(out_ch) if use_batch_norm else nn.Identity(),
                 nn.GELU() if conv_layers > 1 else nn.Identity(),
             ]
@@ -166,7 +172,13 @@ class HilbertNativePatchEmbed(nn.Module):
             next_ch = dim if i == conv_layers - 1 else out_ch
             layers.extend(
                 [
-                    nn.Conv2d(out_ch, next_ch, kernel_size=3, padding=1),
+                    nn.Conv2d(
+                        out_ch,
+                        next_ch,
+                        kernel_size=3,
+                        padding=1,
+                        bias=not use_batch_norm,
+                    ),
                     nn.BatchNorm2d(next_ch) if use_batch_norm else nn.Identity(),
                     nn.GELU() if i < conv_layers - 1 else nn.Identity(),
                 ]
@@ -179,7 +191,7 @@ class HilbertNativePatchEmbed(nn.Module):
         # FPN 金字塔（FPN_0 = features，其后每层 2x avg_pool2d 下采样 + 3x3 Conv）
         # 索引 0 使用 Identity，避免创建永不参与计算的死 Conv2d 参数
         # =====================================================================
-        self.fpn_levels = min(conv_layers, FPN_MAX_LEVELS)
+        self.fpn_levels = static_spec.fpn_levels
         self.fpn_conv = nn.ModuleList(
             [
                 nn.Identity(),
@@ -461,6 +473,7 @@ class HilbertNativePatchEmbed(nn.Module):
         self,
         images: Tensor,
         split_results: List[object],
+        ref_max_level: int | Tensor | None = None,
     ) -> PatchEmbedOutput:
         """前向传播（channels_last + CLS 切片预留）。
 
@@ -539,9 +552,13 @@ class HilbertNativePatchEmbed(nn.Module):
         # 6. 池化（单次 batched / O(3) 次 kernel launch）
         pyramid = build_fpn_pyramid(features, list(self.fpn_conv))
         if self.use_interpolated_pooling:
-            pooled = self._interpolated_pool(pyramid, boxes_tensor, depths_tensor)
+            pooled = self._interpolated_pool(
+                pyramid, boxes_tensor, depths_tensor, ref_max_level=ref_max_level
+            )
         else:
-            pooled = self._dynamic_roi_align(pyramid, boxes_tensor, depths_tensor)
+            pooled = self._dynamic_roi_align(
+                pyramid, boxes_tensor, depths_tensor, ref_max_level=ref_max_level
+            )
 
         # 7. DAFM（可选）
         if self.use_dynamic_weight:

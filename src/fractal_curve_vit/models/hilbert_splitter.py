@@ -23,6 +23,7 @@ from fractal_curve_vit.core.constants import (
     TEMPERATURE_MIN,
     clamp_temperature,
 )
+from fractal_curve_vit.models.fractal_path import compact_valid_order
 
 
 def _expand_valid_mask(
@@ -69,37 +70,54 @@ def _gumbel_ste_with_probs(
 
     n_cand = noisy.shape[-1]
     k_eff = min(k, n_cand)
-    if k_eff >= n_cand:
-        selected = (
-            torch.arange(n_cand, device=logits.device, dtype=torch.long)
-            .expand(*noisy.shape[:-1], n_cand)
+    if mask is None:
+        if k_eff >= n_cand:
+            selected = (
+                torch.arange(n_cand, device=logits.device, dtype=torch.long)
+                .expand(*noisy.shape[:-1], n_cand)
+            )
+            ones = torch.ones_like(noisy)
+            return ones, selected, ones
+        top_vals, top_idx = noisy.topk(k_eff + 1, dim=-1)
+        selected = top_idx[..., :k_eff]
+        thresh = 0.5 * (top_vals[..., k_eff - 1 : k_eff] + top_vals[..., k_eff : k_eff + 1]).detach()
+        temperature = torch.as_tensor(tau, device=logits.device, dtype=torch.float32).clamp(
+            min=TEMPERATURE_MIN
         )
-        ones = torch.ones_like(noisy)
-        if mask is not None:
-            valid_f = mask.to(dtype=noisy.dtype)
-            soft = ones * valid_f
-            mask_ste = ones * valid_f
-        else:
-            soft = ones
-            mask_ste = ones
+        soft = torch.sigmoid(
+            (noisy.to(dtype=torch.float32) - thresh.to(dtype=torch.float32)) / temperature
+        ).to(dtype=logits.dtype)
+        hard_mask = torch.zeros_like(logits).scatter_(-1, selected, 1.0)
+        mask_ste = (hard_mask - soft).detach() + soft
         return mask_ste, selected, soft
 
-    top_vals, top_idx = noisy.topk(k_eff + 1, dim=-1)
-    selected = top_idx[..., :k_eff]
-    thresh = 0.5 * (top_vals[..., k_eff - 1 : k_eff] + top_vals[..., k_eff : k_eff + 1]).detach()
+    valid_f = mask.to(dtype=logits.dtype)
+    n_valid = valid_f.sum(dim=-1, keepdim=True)
+    masked_mean_noisy = (noisy * valid_f).sum(dim=-1, keepdim=True) / n_valid.clamp(min=1.0)
+    if k_eff < n_cand:
+        top_vals, top_idx = noisy.topk(k_eff + 1, dim=-1)
+        selected = top_idx[..., :k_eff]
+        thresh_mid = 0.5 * (
+            top_vals[..., k_eff - 1 : k_eff] + top_vals[..., k_eff : k_eff + 1]
+        ).detach()
+        thresh = torch.where(k_eff < n_valid, thresh_mid, masked_mean_noisy.detach())
+        hard_mask = torch.zeros_like(logits).scatter_(-1, selected, 1.0)
+    else:
+        selected = torch.arange(n_cand, device=logits.device, dtype=torch.long).expand(
+            *noisy.shape[:-1], n_cand
+        )
+        thresh = masked_mean_noisy.detach()
+        hard_mask = torch.ones_like(logits)
+
     temperature = torch.as_tensor(tau, device=logits.device, dtype=torch.float32).clamp(
         min=TEMPERATURE_MIN
     )
-    soft = torch.sigmoid((noisy.to(dtype=torch.float32) - thresh.to(dtype=torch.float32)) / temperature)
-    soft = soft.to(dtype=logits.dtype)
-    hard_mask = torch.zeros_like(logits).scatter_(-1, selected, 1.0)
-    if mask is not None:
-        valid_f = mask.to(dtype=logits.dtype)
-        soft = soft * valid_f
-        hard_mask = hard_mask * valid_f
-        mask_ste = ((hard_mask - soft).detach() + soft) * valid_f
-    else:
-        mask_ste = (hard_mask - soft).detach() + soft
+    soft = torch.sigmoid(
+        (noisy.to(dtype=torch.float32) - thresh.to(dtype=torch.float32)) / temperature
+    ).to(dtype=logits.dtype)
+    soft = soft * valid_f
+    hard_mask = hard_mask * valid_f
+    mask_ste = ((hard_mask - soft).detach() + soft) * valid_f
     return mask_ste, selected, soft
 
 
@@ -152,9 +170,8 @@ class HilbertScoreSmoother(nn.Module):
 
     def __init__(self) -> None:
         super().__init__()
-        self.conv = nn.Conv1d(1, 1, kernel_size=5, padding=2, bias=True)
+        self.conv = nn.Conv1d(1, 1, kernel_size=5, padding=2, bias=False)
         nn.init.zeros_(self.conv.weight)
-        nn.init.zeros_(self.conv.bias)
         with torch.no_grad():
             self.conv.weight[0, 0, 2] = 1.0
 
@@ -162,17 +179,38 @@ class HilbertScoreSmoother(nn.Module):
         self,
         scores: torch.Tensor,
         hilbert_order: torch.Tensor | None = None,
+        valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batched = scores.unsqueeze(0) if scores.ndim == 1 else scores
         order = None if hilbert_order is None else (
             hilbert_order if hilbert_order.ndim == batched.ndim else hilbert_order.unsqueeze(0)
         )
-        ordered = batched if order is None else batched.gather(-1, order)
-        smoothed = self.conv(ordered.unsqueeze(1)).squeeze(1)
-        if order is None:
-            restored = smoothed
-        else:
-            restored = torch.empty_like(smoothed).scatter_(-1, order, smoothed)
+        if valid_mask is None:
+            ordered = batched if order is None else batched.gather(-1, order)
+            smoothed = self.conv(ordered.unsqueeze(1)).squeeze(1)
+            if order is None:
+                restored = smoothed
+            else:
+                restored = torch.empty_like(smoothed).scatter_(-1, order, smoothed)
+            return restored.squeeze(0) if scores.ndim == 1 else restored
+
+        mask = _expand_valid_mask(valid_mask, batched)
+        assert mask is not None
+        base_order = (
+            torch.arange(batched.shape[-1], device=batched.device, dtype=torch.long).expand_as(batched)
+            if order is None
+            else order
+        )
+        valid_ordered = mask.gather(-1, base_order)
+        pos = torch.arange(batched.shape[-1], device=batched.device, dtype=torch.long).expand_as(
+            base_order
+        )
+        compact_pos = compact_valid_order(pos, valid_ordered)
+        compact_order = base_order.gather(-1, compact_pos)
+        valid_compact_f = mask.gather(-1, compact_order).to(dtype=batched.dtype)
+        ordered = batched.gather(-1, compact_order) * valid_compact_f
+        smoothed = self.conv(ordered.unsqueeze(1)).squeeze(1) * valid_compact_f
+        restored = torch.zeros_like(smoothed).scatter_(-1, compact_order, smoothed)
         return restored.squeeze(0) if scores.ndim == 1 else restored
 
 
@@ -191,7 +229,11 @@ class HilbertOptimalSplitter(nn.Module):
                 f"k must be in [{K_MIN_HARD_LIMIT}, {K_MAX_HARD_LIMIT}], got {resolved_k}"
             )
         self.k = resolved_k
-        self.temperature = clamp_temperature(float(temperature))
+        self.register_buffer(
+            "temperature",
+            torch.tensor(clamp_temperature(float(temperature)), dtype=torch.float32),
+            persistent=True,
+        )
         self.smoother = HilbertScoreSmoother()
         self.logit_scale = nn.Parameter(torch.zeros(()))
 
@@ -204,7 +246,7 @@ class HilbertOptimalSplitter(nn.Module):
         valid_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """返回 ``(mask_ste, selected, soft_probs)``，``hard=None`` 时自动跟随训练态。"""
-        smoothed = self.smoother(scores, hilbert_order)
+        smoothed = self.smoother(scores, hilbert_order, valid_mask=valid_mask)
         use_hard = (not self.training) if hard is None else (hard or (not self.training))
         return _gumbel_ste_with_probs(
             smoothed,
@@ -251,15 +293,19 @@ class HilbertOptimalSplitter(nn.Module):
         )
         return mask
 
-    def set_temperature(self, temperature: float | torch.Tensor) -> float | torch.Tensor:
-        """``T = max(t, TEMPERATURE_MIN)``。"""
+    def set_temperature(self, temperature: float | torch.Tensor) -> torch.Tensor:
+        """就地更新持久化 0-D 温度 buffer：``T = max(t, TEMPERATURE_MIN)``。"""
         if isinstance(temperature, torch.Tensor):
-            clamped = temperature.to(dtype=torch.float32).clamp(min=TEMPERATURE_MIN)
-            self.temperature = clamped
-            return clamped
+            clamped = temperature.to(
+                device=self.temperature.device, dtype=torch.float32
+            ).clamp(min=TEMPERATURE_MIN)
+            with torch.no_grad():
+                self.temperature.copy_(clamped)
+            return self.temperature
         clamped_value = clamp_temperature(float(temperature))
-        self.temperature = clamped_value
-        return clamped_value
+        with torch.no_grad():
+            self.temperature.fill_(clamped_value)
+        return self.temperature
 
 
 def selected_indices(

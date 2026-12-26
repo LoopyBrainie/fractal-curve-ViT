@@ -16,4 +16,4 @@ def test_h1ss_stays_under_documented_parameter_budget() -> None:
     splitter = HilbertOptimalSplitter(k=HMFT_K_HARD_GLOBAL_POOL)
     count = sum(parameter.numel() for parameter in splitter.parameters())
     assert count < A6_PARAM_LIMIT
-    assert count == 7
+    assert count == 6

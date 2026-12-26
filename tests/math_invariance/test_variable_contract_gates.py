@@ -248,21 +248,30 @@ def test_gate4_overrides_default_none_and_enforce_boundaries() -> None:
         with pytest.raises(ValueError):
             FractalViTConfig(**params)
 
-    # 默认派生校验：SwiGLU 走 8/3 对齐 64，GELU 走 4 * dim，static_k = 85
+    # 默认派生校验：SwiGLU 走 8/3 对齐 64，GELU 走 4 * dim，static_k = 64 (K_DEFAULT_CAP)
+    from fractal_curve_vit.core.constants import K_DEFAULT_CAP
+
     sw = derive_static_spec(FractalViTConfig(**base, ffn_type="swiglu"))
     ge = derive_static_spec(FractalViTConfig(**base, ffn_type="gelu"))
     assert sw.mlp_dim == 192
     assert ge.mlp_dim == 256
-    assert sw.static_k == 85
+    assert sw.static_k == K_DEFAULT_CAP == 64
     assert sw.rope_grid_scale == 64.0
     assert sw.level_capacity == MAX_LEVEL_CAPACITY
+    assert sw.fpn_levels == 2
+    # cand_range=[1, 2] 仅 2 层深度 → fpn_levels 即使 conv_layers=3 也上限为 2
+    sw_span2 = derive_static_spec(
+        FractalViTConfig(**base, conv_layers=3, override_cand_max_level=2)
+    )
+    assert sw_span2.fpn_levels == 2
     # GELU 允许非 64 倍数 override_mlp_dim
     ge_ov = derive_static_spec(FractalViTConfig(**base, ffn_type="gelu", override_mlp_dim=100))
     assert ge_ov.mlp_dim == 100
-    # uniform 派生 static_k = 4^grid_lv
+    # uniform 派生 static_k = 4^grid_lv 且 fpn_levels == 1（无死 fpn_conv）
     un = derive_static_spec(vit_baseline_config(**base, override_uniform_grid_level=3))
     assert un.static_k == 64
     assert un.uniform_grid_level == 3
+    assert un.fpn_levels == 1
     # fractal_vit_config 预设
     fr = derive_static_spec(fractal_vit_config(**base, override_num_tokens_k=32))
     assert fr.static_k == 32

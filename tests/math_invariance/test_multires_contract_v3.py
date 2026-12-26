@@ -47,7 +47,7 @@ def test_single_model_multires_static_weights_and_padding() -> None:
     torch.manual_seed(0)
     model = _make_model()
     model.eval()
-    assert model.static_k == 85
+    assert model.static_k == 64
     assert model.level_capacity == MAX_LEVEL_CAPACITY
 
     delta_shape = tuple(model.blocks[0].attention.rope_fractal.delta_theta.shape)
@@ -55,13 +55,13 @@ def test_single_model_multires_static_weights_and_padding() -> None:
     bias_shape = tuple(model.region_scorer.depth_bias.weight.shape)
 
     resolutions = [
-        ((32, 32), 3, 3, 84),
-        ((64, 64), 4, 4, 85),
-        ((224, 224), 6, 4, 85),
-        ((512, 512), 6, 4, 85),
-        ((64, 224), 4, 4, 85),
-        ((224, 32), 3, 3, 84),
-        ((48, 80), 4, 4, 85),
+        ((32, 32), 3, 3, 64),
+        ((64, 64), 4, 4, 64),
+        ((224, 224), 6, 4, 64),
+        ((512, 512), 6, 4, 64),
+        ((64, 224), 4, 4, 64),
+        ((224, 32), 3, 3, 64),
+        ((48, 80), 4, 4, 64),
     ]
     for (h, w), exp_l_img, exp_active_max, exp_valid_tokens in resolutions:
         rt = derive_runtime_depth(h, w, 4, model.static_spec, torch.device("cpu"))
@@ -75,7 +75,7 @@ def test_single_model_multires_static_weights_and_padding() -> None:
         assert stats.logits.shape == (2, 4)
         assert stats.logits.dtype == torch.float32
         assert torch.isfinite(stats.logits).all()
-        assert stats.transformer_tokens.shape == (2, 85, 32)
+        assert stats.transformer_tokens.shape == (2, 64, 32)
         assert torch.equal(stats.num_tokens, torch.tensor([exp_valid_tokens, exp_valid_tokens]))
         assert (stats.depth_used <= exp_active_max).all()
 
@@ -93,7 +93,8 @@ def test_single_model_multires_static_weights_and_padding() -> None:
 @pytest.mark.parametrize("amp_dtype", [torch.float32, torch.bfloat16, torch.float16])
 def test_32x32_one_slot_padding_masked_mean_amp_finite(amp_dtype: torch.dtype) -> None:
     torch.manual_seed(42)
-    model = _make_model(depth=1)
+    # 显式 override_num_tokens_k=85 持续覆盖 1-slot padding 与 k_eff >= n_valid 阈值回退路径
+    model = _make_model(depth=1, override_num_tokens_k=85)
     model.train()
     r12 = R12AuxLoss(min_level=1, prior_type="uniform")
     optimizer = torch.optim.AdamW(build_param_groups(model, weight_decay=0.01), lr=1e-3)
@@ -107,6 +108,8 @@ def test_32x32_one_slot_padding_masked_mean_amp_finite(amp_dtype: torch.dtype) -
         assert not metrics["skipped"]
         assert metrics["loss"] == metrics["loss"]  # finite
         assert metrics["aux_loss"] == metrics["aux_loss"]  # finite
+        assert model.region_scorer.proj.weight.grad is not None
+        assert model.region_scorer.proj.weight.grad.abs().sum() > 0
     else:
         # CPU DNNL on avx2_vnni_2 does not support bf16/fp16 backward; verify AMP forward
         with torch.no_grad(), torch.amp.autocast(device_type="cpu", dtype=amp_dtype, enabled=True):
@@ -114,6 +117,58 @@ def test_32x32_one_slot_padding_masked_mean_amp_finite(amp_dtype: torch.dtype) -
         assert stats.logits.dtype == torch.float32
         assert torch.isfinite(stats.logits).all()
         assert torch.equal(stats.num_tokens, torch.tensor([84, 84]))
+
+
+def test_32x32_default_h1ss_has_nonzero_splitter_and_scorer_grads() -> None:
+    torch.manual_seed(0)
+    model = _make_model(depth=2).train()
+    images = torch.randn(2, 3, 32, 32)
+    targets = torch.tensor([1, 3], dtype=torch.long)
+    loss = torch.nn.functional.cross_entropy(model(images).logits, targets)
+    loss.backward()
+    for name, param in model.named_parameters():
+        if param.requires_grad:
+            assert param.grad is not None, f"{name} grad is None"
+            assert param.grad.abs().max().item() > 0.0, f"{name} grad is zero"
+
+
+def test_32x32_invalid_candidates_zero_perturbation_h1ss_and_entmax() -> None:
+    torch.manual_seed(0)
+    images = torch.randn(1, 3, 32, 32)
+    valid_mask = None
+
+    for stype in ("h1ss", "entmax"):
+        model = _make_model(splitter_type=stype, depth=1).eval()
+        if stype == "h1ss":
+            with torch.no_grad():
+                model.candidate_splitter.smoother.conv.weight.fill_(0.2)
+            ho = model.candidate_grid.hilbert_order.unsqueeze(0)
+            valid_mask = model.candidate_grid.depths <= 3
+            s_clean = torch.randn(1, model.candidate_grid.num_candidates)
+            s_dirty = s_clean.clone()
+            s_dirty[:, ~valid_mask] = 1e3
+            out_clean = model.candidate_splitter.smoother(s_clean, ho, valid_mask=valid_mask)
+            out_dirty = model.candidate_splitter.smoother(s_dirty, ho, valid_mask=valid_mask)
+            assert (out_clean[:, valid_mask] - out_dirty[:, valid_mask]).abs().max().item() == 0.0
+        else:
+            ho = model.candidate_grid.hilbert_order.unsqueeze(0)
+            dp = model.candidate_grid.depths.unsqueeze(0)
+            valid_mask = model.candidate_grid.depths <= 3
+            f_clean = torch.randn(1, model.candidate_grid.num_candidates, 32)
+            f_dirty = f_clean.clone()
+            f_dirty[:, ~valid_mask, :] = 1e3
+            _, _, sp_clean, raw_clean = model.candidate_splitter.select_topk_ste_with_probs(
+                f_clean, ho, dp, model.static_k, valid_mask=valid_mask
+            )
+            _, _, sp_dirty, raw_dirty = model.candidate_splitter.select_topk_ste_with_probs(
+                f_dirty, ho, dp, model.static_k, valid_mask=valid_mask
+            )
+            assert (sp_clean[:, valid_mask] - sp_dirty[:, valid_mask]).abs().max().item() == 0.0
+            assert (raw_clean[:, valid_mask] - raw_dirty[:, valid_mask]).abs().max().item() == 0.0
+
+        with torch.no_grad():
+            stats = model(images)
+            assert torch.isfinite(stats.logits).all()
 
 
 def test_rope_high_order_subspaces_exact_identity_above_l_img() -> None:

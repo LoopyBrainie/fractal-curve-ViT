@@ -15,7 +15,7 @@ from fractal_curve_vit.training import fractal_grad_scaler
 
 def test_set_temperature_respects_floor_and_schedule() -> None:
     splitter = HilbertOptimalSplitter(k=HMFT_K_HARD_GLOBAL_POOL)
-    assert float(splitter.set_temperature(0.1)) == 0.3
+    torch.testing.assert_close(splitter.set_temperature(0.1), torch.tensor(0.3))
     scheduled = splitter.set_temperature(splitter_temperature(0.0))
     torch.testing.assert_close(scheduled, torch.tensor(1.0))
     assert splitter.temperature == 1.0 or torch.equal(

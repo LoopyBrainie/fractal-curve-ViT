@@ -253,10 +253,19 @@ class OrientationExtractor(nn.Module):
         return rotation_states(paths).to(dtype=torch.float32) * (-math.pi / 2)
 
 
+def compact_valid_order(keys: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
+    """将无效候选（``valid_mask == False``）排序键置为 ``long`` 最大值沉底后做稳定排序。"""
+    keys_long = keys.to(dtype=torch.long)
+    valid = valid_mask.to(device=keys_long.device, dtype=torch.bool)
+    sentinel = torch.full_like(keys_long, torch.iinfo(torch.long).max)
+    return torch.argsort(torch.where(valid, keys_long, sentinel), dim=-1, stable=True)
+
+
 __all__ = [
     "OrientationExtractor",
     "VectorizedPathEncoder",
     "common_ancestor_depth",
+    "compact_valid_order",
     "lca_attention_bias",
     "coords_from_paths",
     "quadrant_paths",
