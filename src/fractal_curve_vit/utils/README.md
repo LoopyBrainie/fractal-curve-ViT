@@ -5,7 +5,7 @@ Diagnostic, numerical-guard, and dynamic-shape utility layer for `fractal_curve_
 
 ## Interface
 - `[cls_attention.py:CLSDepthAttentionResult]` (`depth_mass`, `link_broken`), `[cls_attention.py:compute_cls_depth_attention]`, `[cls_attention.py:CLSAttentionTracker]` (`record`, buffers `depth0_history`, `all_depths_history`, `history_count`, attribute `diagnostics: LazyDiagnostics`; imports `DEPTH0_THRESHOLD` from `core/constants.py`)
-- `[gradient_monitor.py:sanitize_grad]`, `[gradient_monitor.py:GradientFlowMonitor]` (`attach`, `close`, `record`, `generate_table`, buffers `grad_norm_history`, `grad_max_history`, `grad_zero_count`, `total_samples`; imports `DEAD_GRAD_NORM`, `GRAD_CLAMP_BOUND` from `core/constants.py`)
+- `[gradient_monitor.py:sanitize_grad]`, `[gradient_monitor.py:GradientFlowMonitor]` (`__init__(model, enabled=True, capacity=64, *, attach_sanitize_hooks=False)`, `attach`, `close`, `record`, `generate_table`, buffers `grad_norm_history`, `grad_max_history`, `grad_zero_count`, `total_samples`; imports `DEAD_GRAD_NORM`, `GRAD_CLAMP_BOUND` from `core/constants.py`)
 - `[lazy_diagnostics.py:LazyDiagnostics]` (`__slots__ = ("_model", "_filled")`, `_ensure_filled`, `__repr__`, `__getitem__`, `get`, `__bool__`, `__contains__`, `__iter__`, `keys`, `values`, `items`)
 - `[nan_guard.py:NaNGuard]` (`__init__(model=None, skip_on_nan=True, check_frequency=1)`, `is_healthy(loss, model=None) -> bool`, attributes `step_count`, `issue_count`, `nan_count`, `inf_count`)
 - `[shape_stabilizer.py:ShapeStabilizer]` (defaults sourced from `core/constants.py:SHAPE_LOW_FREQ_BUCKETS` / `SHAPE_HIGH_FREQ_BUCKETS`, `get_nearest_bucket`, `pad_to_bucket`, `pad_coordinates`, `extra_repr`, non-persistent buffers `low_freq_buckets`, `high_freq_buckets`, `buckets`)
