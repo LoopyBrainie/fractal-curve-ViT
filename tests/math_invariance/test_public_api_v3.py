@@ -1,29 +1,40 @@
-"""公共入口导出已迁移的分类模型。
-
-文档要求训练器从包入口读取 FractalCurveViT，而不是从占位脚本打印问候。
-导出的类必须就是模型实现，TrainingStats 必须带文档列出的字段。
-"""
+"""公共 API 契约测试（7 阶段重构版）。"""
 
 from __future__ import annotations
 
-import fractal_curve_vit
-from fractal_curve_vit.models.fractal_vit import FractalCurveViT, TrainingStats
+from dataclasses import fields
 
-
-def test_package_exports_the_model_not_a_placeholder() -> None:
-    assert fractal_curve_vit.FractalCurveViT is FractalCurveViT
-    assert not hasattr(fractal_curve_vit, "main")
+from fractal_curve_vit import (
+    FractalCurveViT,
+    FractalViTConfig,
+    TrainingStats,
+    fractal_vit_config,
+    vit_baseline_config,
+)
 
 
 def test_training_stats_has_documented_fields() -> None:
-    fields = set(TrainingStats.__dataclass_fields__)
-    assert {
+    names = {f.name for f in fields(TrainingStats)}
+    assert names == {
         "logits",
         "num_tokens",
         "depth_used",
-        "depth_distribution",
         "features",
         "transformer_tokens",
-        "shared_features",
-        "auxiliary_outputs",
-    } <= fields
+        "selected_depths",
+        "is_split",
+        "sigma_between",
+        "p_split",
+        "pool_weights",
+    }
+
+
+def test_public_exports_and_presets() -> None:
+    assert FractalCurveViT is not None
+    assert FractalViTConfig is not None
+    f_cfg = fractal_vit_config(dim=64, heads=2, dim_head=32, num_classes=10, depth=2)
+    b_cfg = vit_baseline_config(dim=64, heads=2, dim_head=32, num_classes=10, depth=2)
+    assert f_cfg.splitter_type == "h1ss"
+    assert f_cfg.rope_phys_ratio == 0.50
+    assert b_cfg.splitter_type == "uniform"
+    assert b_cfg.rope_phys_ratio == 1.0

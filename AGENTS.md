@@ -35,7 +35,7 @@ uv run pytest -m review_l2_math  # 按审查 marker 过滤（review_l2_math / re
 ## 硬性约束（违反即回归）
 
 - 零 `@torch._dynamo.disable`、零 `lru_cache`（src/ 内）；整模型与全热路径 `graph_break_count == 0`。
-- 热路径零 `.item()`/`.tolist()`/cudaSync；host sync 只允许在显式诊断/host 边界：`embed_output`、`split_results_from_mask`、`extra_repr`、`NaNGuard.is_healthy`、`training.py:train_step`。
+- 热路径零 `.item()`/`.tolist()`/cudaSync；host sync 只允许在显式诊断/host 边界：`NaNGuard.is_healthy`、`training.py:train_step`、`training.py:eval_step`（及 `_compute_hard_pairwise_iou` / `_compute_depth_stratified_spatial_kl`）。
 - FP32 岛：双 RoPE 旋转在 `torch.amp.autocast(..., enabled=False)` 下以 float32 计算后回原 dtype；logits clamp×modulation、entmax backward、R12 损失均在 float32。
 - 数值边界一律引用 `core/constants.py`，不得手写魔数。
 - 已丢弃模块不得复活：`ConditionalLayerNorm`、`AdaptiveLayerNorm`、`ScaleAwareNorm`、`dual_path`/`DualPath`、`TrainingStatsV2`。

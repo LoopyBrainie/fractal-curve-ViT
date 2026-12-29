@@ -1,12 +1,8 @@
-"""SwiGLU 前馈。
-
-    SwiGLU(x) = Dropout(W_out(SiLU(W_gate x) ⊙ W_value x))
-    Adaptive(x) = FFN(LayerNorm(x))
-
-SwiGLU 构造期强制校验 ``hidden_dim % TENSOR_CORE_ALIGNMENT == 0``，禁止静默向上对齐改写。
-"""
+"""Stage 5: 无偏置 ``RMSNorm`` + 默认 ``SwiGLU(bias=False)`` / 可选方差距对齐 ``GELU``。"""
 
 from __future__ import annotations
+
+import math
 
 import torch
 import torch.nn as nn
@@ -62,7 +58,7 @@ class SwiGLUFFN(nn.Module):
 
 
 class AdaptiveFractalFeedForward(nn.Module):
-    """LayerNorm 之后走 SwiGLU 或 GELU。不把残差加回输入。"""
+    """无偏置 ``RMSNorm`` 之后走 ``SwiGLU(bias=False)`` 或 ``GELU(bias=False)``。"""
 
     def __init__(
         self,
@@ -71,22 +67,28 @@ class AdaptiveFractalFeedForward(nn.Module):
         dropout: float = 0.0,
         ffn_type: FFNType = "swiglu",
         bias: bool = False,
+        align_gelu_variance: bool = False,
     ) -> None:
         super().__init__()
         self.dim = dim
         self.hidden_dim = hidden_dim
         self.ffn_type: FFNType = ffn_type
-        self.norm = nn.LayerNorm(dim)
+        self.align_gelu_variance = align_gelu_variance
+        self.norm = nn.RMSNorm(dim)
         if ffn_type == "swiglu":
             self.swiglu: SwiGLUFFN | None = SwiGLUFFN(dim, hidden_dim, dropout, bias=bias)
             self.main_net: nn.Sequential | None = None
         elif ffn_type == "gelu":
             self.swiglu = None
+            w_out = nn.Linear(hidden_dim, dim, bias=bias)
+            if align_gelu_variance:
+                with torch.no_grad():
+                    w_out.weight.mul_(1.0 / math.sqrt(3.5))
             self.main_net = nn.Sequential(
                 nn.Linear(dim, hidden_dim, bias=bias),
                 nn.GELU(),
                 nn.Dropout(dropout),
-                nn.Linear(hidden_dim, dim, bias=bias),
+                w_out,
                 nn.Dropout(dropout),
             )
         else:

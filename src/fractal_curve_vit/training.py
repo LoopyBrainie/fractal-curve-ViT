@@ -1,17 +1,21 @@
-"""训练数值设置与最小闭环工具。
+"""Stage 7: 纯任务损失训练闭环、结构化参数二分、纯参数 EMA 与硬树几何遥测。
 
 包含：
-- ``fractal_grad_scaler``: 使用 ``core/constants.py`` 锁定的 GradScaler 常量（2048 / 500 / 0.5）。
+- ``fractal_grad_scaler``: 使用 ``core/constants.py`` 锁定的 GradScaler 常量。
 - ``configure_cuda``: CUDA TF32 / cuDNN benchmark 开关。
-- ``build_param_groups``: 优化器权重衰减分组。
+- ``build_param_groups``: 基于模块类型 ``(nn.Embedding, nn.RMSNorm, nn.LayerNorm)``、
+  ``ndim < 2``、``.endswith('.bias')`` 与 ``no_weight_decay_params()`` 的严格二分。
 - ``build_warmup_cosine_scheduler``: Warmup + Cosine 学习率调度器。
-- ``train_step``: 单步闭环（解包 DDP/compile、温度 buffer 就地退火、AMP 前向、FP32 损失、NaNGuard 互斥检查、自动读取 LR 动态梯度裁剪、scaler 更新）。
-- ``eval_step``: 无梯度验证评测（Top-1 / Top-5 / 诊断边界 depth_distribution，自动恢复 training 状态）。
-- ``save_checkpoint`` / ``load_checkpoint``: 纯张量/基础类型字典（``weights_only=True`` 安全）。
+- ``ModelEMA``: 仅平滑 ``requires_grad`` 浮点参数；``eval_model()`` 注入 ``canonical_eval()``。
+- ``train_step``: 纯任务损失单步闭环（支持硬标签 CE/LS 与软标签 ``[B, C]``）。
+- ``eval_step``: 无梯度验证评测（Top-1/Top-5、``Hard_Pairwise_IoU``、只读
+  ``Depth-Stratified Spatial KL``、3 阶精确树背包 DP ``η_bet``、叶深度分布、``N_eff``）。
+- ``save_checkpoint`` / ``load_checkpoint``: ``weights_only=True`` 安全存档。
 """
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import math
 from pathlib import Path
@@ -23,27 +27,21 @@ from torch import Tensor, nn
 from torch.optim.lr_scheduler import LambdaLR
 
 from fractal_curve_vit.core.constants import (
-    GRAD_CLIP_BASE_LR,
+    DEFAULT_MAX_GRAD_NORM,
+    DEFAULT_WEIGHT_DECAY,
+    EPS,
     GRAD_SCALER_BACKOFF_FACTOR,
     GRAD_SCALER_GROWTH_INTERVAL,
     GRAD_SCALER_INIT_SCALE,
-    dynamic_grad_clip_norm,
-    splitter_temperature,
 )
-from fractal_curve_vit.core.measure_auxiliary_loss import (
-    R12AuxLoss,
-    batch_depth_distribution,
-    soft_depth_distribution,
+from fractal_curve_vit.core.contract import (
+    TrainConfig,
+    TrainStepSchedule,
+    derive_step_schedule,
 )
 from fractal_curve_vit.utils.nan_guard import NaNGuard
 
-_NO_DECAY_SUBSTRINGS = (
-    "cls_token",
-    "delta_theta",
-    "_residual_gate",
-    "depth_bias",
-    "smoother.conv.weight",
-)
+_NO_DECAY_MODULE_TYPES = (nn.Embedding, nn.RMSNorm, nn.LayerNorm)
 
 
 def _unwrap_model(model: nn.Module) -> nn.Module:
@@ -65,7 +63,6 @@ def fractal_grad_scaler(
     enabled: bool = True,
     device: str | None = None,
 ) -> torch.amp.GradScaler | None:
-    """使用 ``GRAD_SCALER_INIT_SCALE / GROWTH_INTERVAL / BACKOFF_FACTOR`` 构造 GradScaler。"""
     if not enabled:
         return None
     kwargs = {
@@ -80,7 +77,6 @@ def fractal_grad_scaler(
 
 
 def configure_cuda() -> None:
-    """打开三条 CUDA 开关。没有 CUDA 时不改全局状态。"""
     if not torch.cuda.is_available():
         return
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -88,26 +84,33 @@ def configure_cuda() -> None:
     torch.backends.cudnn.benchmark = True
 
 
-def _is_no_decay(name: str, param: nn.Parameter) -> bool:
-    if param.ndim < 2 or name.endswith(".bias"):
-        return True
-    return any(token in name for token in _NO_DECAY_SUBSTRINGS)
-
-
 def build_param_groups(
     model: nn.Module,
-    weight_decay: float = 0.05,
+    weight_decay: float = DEFAULT_WEIGHT_DECAY,
 ) -> list[dict[str, Any]]:
-    """按参数类型拆分 weight_decay / no_decay 两组（仅返回非空组）。"""
+    """结构化严格二分 ``decay ⊔ no_decay == trainable_params``（按 ``id(param)``）。"""
+    no_decay_ids: set[int] = set()
+    for mod in model.modules():
+        if isinstance(mod, _NO_DECAY_MODULE_TYPES):
+            for p in mod.parameters(recurse=False):
+                no_decay_ids.add(id(p))
+        hook = getattr(mod, "no_weight_decay_params", None)
+        if callable(hook):
+            for p in hook():
+                no_decay_ids.add(id(p))
+
     decay: list[nn.Parameter] = []
     no_decay: list[nn.Parameter] = []
+    seen: set[int] = set()
     for name, param in model.named_parameters():
-        if not param.requires_grad:
+        if not param.requires_grad or id(param) in seen:
             continue
-        if _is_no_decay(name, param):
+        seen.add(id(param))
+        if id(param) in no_decay_ids or param.ndim < 2 or name.endswith(".bias"):
             no_decay.append(param)
         else:
             decay.append(param)
+
     groups: list[dict[str, Any]] = []
     if decay:
         groups.append({"params": decay, "weight_decay": float(weight_decay)})
@@ -122,7 +125,6 @@ def build_warmup_cosine_scheduler(
     warmup_steps: int = 0,
     min_lr_ratio: float = 0.01,
 ) -> LambdaLR:
-    """构造线性 Warmup + 余弦退火 ``LambdaLR`` 调度器。"""
     if total_steps < 1:
         raise ValueError(f"total_steps must be >= 1, got {total_steps}")
     if warmup_steps < 0:
@@ -143,108 +145,113 @@ def build_warmup_cosine_scheduler(
     return LambdaLR(optimizer, lr_lambda)
 
 
+class ModelEMA:
+    """纯参数 EMA：仅平滑 ``requires_grad`` 浮点参数，绝不平滑 ``measure_beta`` 等 buffer。"""
+
+    def __init__(self, model: nn.Module, decay: float = 0.9998) -> None:
+        if not (0.0 <= decay < 1.0):
+            raise ValueError(f"ema decay must be in [0, 1), got {decay}")
+        self.decay = float(decay)
+        unwrapped = _unwrap_model(model)
+        self.shadow: dict[str, Tensor] = {
+            name: param.detach().clone().to(dtype=torch.float32)
+            for name, param in unwrapped.named_parameters()
+            if param.requires_grad and param.is_floating_point()
+        }
+        self._base_model = unwrapped
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        unwrapped = _unwrap_model(model)
+        d = self.decay
+        for name, param in unwrapped.named_parameters():
+            if name in self.shadow:
+                self.shadow[name].mul_(d).add_(param.detach().to(dtype=torch.float32), alpha=1.0 - d)
+
+    def state_dict(self) -> dict[str, Tensor]:
+        return {k: v.detach().clone() for k, v in self.shadow.items()}
+
+    def load_state_dict(self, state: dict[str, Tensor]) -> None:
+        for k, v in state.items():
+            if k in self.shadow:
+                self.shadow[k].copy_(v.to(device=self.shadow[k].device, dtype=torch.float32))
+
+    def eval_model(self) -> nn.Module:
+        """返回挂载 EMA 参数并强制注入 ``canonical_eval()`` 的评估模型副本。"""
+        ema_copy = copy.deepcopy(self._base_model)
+        with torch.no_grad():
+            for name, param in ema_copy.named_parameters():
+                if name in self.shadow:
+                    param.copy_(self.shadow[name].to(device=param.device, dtype=param.dtype))
+        if hasattr(ema_copy, "apply_step_schedule"):
+            ema_copy.apply_step_schedule(TrainStepSchedule.canonical_eval())
+        ema_copy.eval()
+        return ema_copy
+
+
+def soft_target_cross_entropy(logits: Tensor, targets: Tensor) -> Tensor:
+    """支持硬标签 ``[B]``（long）与软标签 ``[B, C]``（float）的 FP32 交叉熵。"""
+    logits_fp32 = logits.to(dtype=torch.float32)
+    if targets.ndim == 1:
+        return F.cross_entropy(logits_fp32, targets)
+    log_probs = F.log_softmax(logits_fp32, dim=-1)
+    return -(targets.to(dtype=torch.float32) * log_probs).sum(dim=-1).mean()
+
+
 def train_step(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,
     images: Tensor,
     targets: Tensor,
     *,
-    criterion: Any = F.cross_entropy,
-    aux_loss: R12AuxLoss | None = None,
+    criterion: Any = soft_target_cross_entropy,
     scaler: torch.amp.GradScaler | None = None,
     nan_guard: NaNGuard | None = None,
-    amp_dtype: torch.dtype | None = None,
-    progress: float = 0.0,
-    current_lr: float | None = None,
-    base_lr: float = GRAD_CLIP_BASE_LR,
+    amp_dtype: torch.dtype | None = torch.bfloat16,
+    schedule: TrainStepSchedule | None = None,
+    max_grad_norm: float = DEFAULT_MAX_GRAD_NORM,
+    m_eff: Tensor | None = None,
 ) -> dict[str, float | bool]:
-    """执行单次前反向训练步（FP32 计算 ``criterion`` 与 ``aux_loss``，兼容 DDP/``torch.compile``）。"""
+    """纯任务损失单步训练闭环（默认 BF16 无 GradScaler；兼容 FP16 + GradScaler）。"""
     unwrapped = _unwrap_model(model)
     if nan_guard is not None and getattr(unwrapped, "enable_nan_grad_hooks", False):
         raise ValueError(
             "enable_nan_grad_hooks=True conflicts with NaNGuard; disable one to prevent silent NaN masking"
         )
 
-    temp_t = splitter_temperature(progress)
-    splitter = getattr(unwrapped, "candidate_splitter", None)
-    if splitter is not None and hasattr(splitter, "set_temperature"):
-        splitter.set_temperature(temp_t)
-        temp = float(splitter.temperature.detach().item())
-    else:
-        temp = float(temp_t.item())
-
-    resolved_lr = float(optimizer.param_groups[0]["lr"]) if current_lr is None else float(current_lr)
+    if schedule is not None and hasattr(unwrapped, "apply_step_schedule"):
+        unwrapped.apply_step_schedule(schedule)
 
     optimizer.zero_grad(set_to_none=True)
 
-    use_autocast = amp_dtype is not None
+    use_autocast = amp_dtype is not None and images.device.type == "cuda"
     with torch.amp.autocast(
         device_type=images.device.type,
         dtype=amp_dtype,
         enabled=use_autocast,
     ):
-        stats = model(images)
+        logits = model(images, m_eff=m_eff)
 
-    # 严格在 autocast 外部以 FP32 计算任务损失与 R12 辅助损失
-    logits_fp32 = stats.logits.to(dtype=torch.float32)
-    task_loss = criterion(logits_fp32, targets)
-
-    r12_term = task_loss.new_zeros(())
-    aux_out = stats.auxiliary_outputs
-    if aux_loss is not None and isinstance(aux_out, dict):
-        cand_scores = aux_out["candidate_scores"].to(dtype=torch.float32)
-        soft_probs = aux_out["soft_probs"].to(dtype=torch.float32)
-        parent_idx = aux_out["parent_idx"]
-        child_idx = aux_out["child_idx"]
-        cand_depths = aux_out["candidate_depths"]
-        active_min_level = aux_out["active_min_level"]
-        active_max_t = aux_out["active_max_level"]
-        cand_max_cap = aux_out["cand_max_capacity"]
-        active_cand_mask = aux_out["active_cand_mask"]
-        active_edge_mask = aux_out["active_edge_mask"]
-        if cand_depths.ndim == 1:
-            cand_depths = cand_depths.unsqueeze(0).expand(soft_probs.shape[0], -1)
-        parent_scores = cand_scores[:, parent_idx]
-        child_scores = cand_scores[:, child_idx]
-        p_batch = soft_depth_distribution(
-            soft_probs,
-            cand_depths,
-            max_level=cand_max_cap,
-            min_level=active_min_level,
-            active_max_t=active_max_t,
-            active_cand_mask=active_cand_mask,
-        )
-        r12_term = aux_loss(
-            parent_scores,
-            child_scores,
-            p_batch,
-            active_max_t=active_max_t,
-            edge_mask=active_edge_mask,
-        )
-
-    total_loss = task_loss + r12_term
+    logits_fp32 = logits.to(dtype=torch.float32)
+    loss = criterion(logits_fp32, targets)
 
     if scaler is not None:
-        scaler.scale(total_loss).backward()
+        scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
     else:
-        total_loss.backward()
+        loss.backward()
 
-    if nan_guard is not None and not nan_guard.is_healthy(total_loss, model):
+    if nan_guard is not None and not nan_guard.is_healthy(loss, model):
         optimizer.zero_grad(set_to_none=True)
         if scaler is not None:
             scaler.update()
         return {
-            "loss": float(total_loss.detach().item()),
-            "task_loss": float(task_loss.detach().item()),
-            "aux_loss": float(r12_term.detach().item()),
+            "loss": float(loss.detach().item()),
             "grad_norm": float("nan"),
             "skipped": True,
-            "temperature": temp,
         }
 
-    max_norm = float(dynamic_grad_clip_norm(resolved_lr, base_lr).item())
-    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float(max_grad_norm))
 
     if scaler is not None:
         scaler.step(optimizer)
@@ -253,13 +260,139 @@ def train_step(
         optimizer.step()
 
     return {
-        "loss": float(total_loss.detach().item()),
-        "task_loss": float(task_loss.detach().item()),
-        "aux_loss": float(r12_term.detach().item()),
+        "loss": float(loss.detach().item()),
         "grad_norm": float(grad_norm.detach().item()),
         "skipped": False,
-        "temperature": temp,
     }
+
+
+def _compute_hard_pairwise_iou(is_split: Tensor) -> float:
+    """评估 batch 内所有不同图像对 ``(i, j)`` 在二值 ``is_split [B, N_int]`` 上的平均 Jaccard IoU。"""
+    bsz = int(is_split.shape[0])
+    if bsz < 2:
+        return 0.0
+    m = is_split.to(dtype=torch.float32)
+    inter = torch.matmul(m, m.t())
+    area = m.sum(dim=-1)
+    union = area.unsqueeze(1) + area.unsqueeze(0) - inter
+    iou = torch.where(union > 0.0, inter / union.clamp(min=EPS), torch.ones_like(inter))
+    tri = torch.triu(torch.ones(bsz, bsz, device=m.device, dtype=torch.bool), diagonal=1)
+    return float(iou[tri].mean().item())
+
+
+def _compute_depth_stratified_spatial_kl(
+    p_split: Tensor,
+    internal_depths: Tensor,
+) -> float:
+    """只读深度分层空间 KL：``∑_l (m_l / m) · KL(q_hat_l ‖ U(4^l))``。"""
+    p_bar = p_split.to(dtype=torch.float32).mean(dim=0)
+    m_total = float(p_bar.sum().item())
+    if m_total <= EPS:
+        return 0.0
+    kl_total = 0.0
+    for lv in sorted(set(internal_depths.tolist())):
+        mask = internal_depths == lv
+        p_l = p_bar[mask]
+        m_l = float(p_l.sum().item())
+        if m_l <= EPS:
+            continue
+        q_hat = p_l / (m_l + EPS)
+        n_l = int(p_l.numel())
+        u_l = 1.0 / float(n_l)
+        kl_l = float((q_hat * torch.log((q_hat.clamp(min=EPS)) / u_l)).sum().item())
+        kl_total += (m_l / m_total) * max(0.0, kl_l)
+    return kl_total
+
+
+def _max_plus_conv_4(children: list[Tensor], max_k: int) -> Tensor:
+    """对 4 个子节点的背包表 ``[B, C_q]`` 做 max-plus 卷积，截取 ``[0..max_k]``。"""
+    acc = children[0][:, : max_k + 1]
+    neg_inf = -1e30
+    for nxt in children[1:]:
+        nxt_c = nxt[:, : max_k + 1]
+        bsz, l1 = acc.shape
+        l2 = nxt_c.shape[1]
+        out_len = min(max_k + 1, l1 + l2 - 1)
+        out = acc.new_full((bsz, out_len), neg_inf)
+        for j in range(l2):
+            hi = min(l1, out_len - j)
+            if hi <= 0:
+                break
+            cand = acc[:, :hi] + nxt_c[:, j : j + 1]
+            out[:, j : j + hi] = torch.maximum(out[:, j : j + hi], cand)
+        acc = out
+    return acc
+
+
+def compute_exact_tree_knapsack_eta_bet(
+    sigma_between: Tensor,
+    is_split: Tensor,
+    level_slices: tuple[tuple[int, int, int], ...],
+    m_budget: int,
+) -> Tensor:
+    """3 阶精确树背包 DP 方差捕获效率 ``η_bet ∈ [0, 1]``（返回 ``[B]`` FP32）。
+
+    节点收益 ``r_u = 4^{-d_u} · σ²_between(u)``；支持默认 ``L_cand = 4``（内部层 ``d=1, 2, 3``）。
+    边界 ``m == 0``、``OPT(m) == 0`` 或 ``m == N_active`` 时返回 ``1.0``。
+    """
+    bsz, n_int = sigma_between.shape
+    device = sigma_between.device
+    if m_budget <= 0 or m_budget >= n_int or n_int == 0:
+        return torch.ones(bsz, device=device, dtype=torch.float32)
+
+    int_slices = level_slices[:-1]
+    num_int_levels = len(int_slices)
+    r_list: list[Tensor] = []
+    for li, (off, cnt, _) in enumerate(int_slices):
+        depth = li + 1
+        weight = 4.0 ** (-depth)
+        r_list.append(sigma_between[:, off : off + cnt].to(dtype=torch.float32) * weight)
+    r_all = torch.cat(r_list, dim=1)
+    model_gain = (r_all * is_split.to(dtype=torch.float32)).sum(dim=-1)
+
+    neg_inf = -1e30
+    dp_by_level: dict[int, Tensor] = {}
+    for li in range(num_int_levels - 1, -1, -1):
+        _, cnt, side = int_slices[li]
+        r_lv = r_list[li]  # [B, cnt]
+        if li == num_int_levels - 1:
+            # 叶子内部层（d=3）：dp[0]=0, dp[1]=r_u
+            dp = r_lv.new_zeros(bsz, cnt, 2)
+            dp[:, :, 1] = r_lv
+            dp_by_level[li] = dp
+        else:
+            c_dp = dp_by_level[li + 1]  # [B, c_cnt, cap_c]
+            c_side = int_slices[li + 1][2]
+            cap_c = c_dp.shape[-1]
+            c_grid = c_dp.view(bsz, c_side, c_side, cap_c)
+            # [B, side, side, 4, cap_c] -> [B*cnt, cap_c] per child
+            c4 = (
+                c_grid.view(bsz, side, 2, side, 2, cap_c)
+                .permute(0, 1, 3, 2, 4, 5)
+                .reshape(bsz * cnt, 4, cap_c)
+            )
+            max_comb = min(m_budget - 1, 4 * (cap_c - 1))
+            comb = _max_plus_conv_4([c4[:, q, :] for q in range(4)], max_comb)
+            comb = comb.view(bsz, cnt, -1)
+            dp = r_lv.new_full((bsz, cnt, comb.shape[-1] + 1), neg_inf)
+            dp[:, :, 0] = 0.0
+            dp[:, :, 1:] = r_lv.unsqueeze(-1) + comb
+            dp_by_level[li] = dp
+
+    # 根层：对 4 个 d=1 节点做 max-plus 卷积得 OPT(m)
+    root_dp = dp_by_level[0]  # [B, 4, cap_1]
+    opt_table = _max_plus_conv_4([root_dp[:, q, :] for q in range(root_dp.shape[1])], m_budget)
+    if opt_table.shape[1] <= m_budget:
+        opt = opt_table[:, -1]
+    else:
+        opt = opt_table[:, m_budget]
+
+    eta = torch.where(
+        opt > EPS,
+        (model_gain / (opt + EPS)).clamp(0.0, 1.0),
+        torch.ones_like(opt),
+    )
+    return eta
 
 
 def eval_step(
@@ -267,15 +400,18 @@ def eval_step(
     images: Tensor,
     targets: Tensor,
     *,
-    criterion: Any = F.cross_entropy,
-    amp_dtype: torch.dtype | None = None,
+    criterion: Any = soft_target_cross_entropy,
+    amp_dtype: torch.dtype | None = torch.bfloat16,
+    m_eff: Tensor | None = None,
 ) -> dict[str, Any]:
-    """无梯度验证步（rank-local 指标；诊断边界汇总 ``depth_distribution``，自动恢复训练态）。"""
+    """无梯度验证评测（评估前强制注入 ``canonical_eval()`` 并自动恢复训练态）。"""
     was_training = model.training
     unwrapped = _unwrap_model(model)
     try:
+        if hasattr(unwrapped, "apply_step_schedule"):
+            unwrapped.apply_step_schedule(TrainStepSchedule.canonical_eval())
         model.eval()
-        use_autocast = amp_dtype is not None
+        use_autocast = amp_dtype is not None and images.device.type == "cuda"
         with (
             torch.no_grad(),
             torch.amp.autocast(
@@ -284,32 +420,64 @@ def eval_step(
                 enabled=use_autocast,
             ),
         ):
-            stats = model(images)
+            logits, stats = model(images, m_eff=m_eff, return_diagnostics=True)
 
-        logits_fp32 = stats.logits.to(dtype=torch.float32)
+        logits_fp32 = logits.to(dtype=torch.float32)
         loss = criterion(logits_fp32, targets)
+        hard_targets = targets if targets.ndim == 1 else targets.argmax(dim=-1)
         preds = logits_fp32.argmax(dim=-1)
-        top1 = (preds == targets).to(dtype=torch.float32).mean()
+        top1 = (preds == hard_targets).to(dtype=torch.float32).mean()
         k_top = min(5, int(logits_fp32.shape[-1]))
         topk_idx = logits_fp32.topk(k_top, dim=-1).indices
-        top5 = (topk_idx == targets.unsqueeze(-1)).any(dim=-1).to(dtype=torch.float32).mean()
+        top5 = (topk_idx == hard_targets.unsqueeze(-1)).any(dim=-1).to(dtype=torch.float32).mean()
 
         depth_dist: dict[int, float] = {}
-        selected_depths = getattr(stats, "selected_depths", None)
-        if selected_depths is not None and selected_depths.numel() > 0:
-            max_level = int(getattr(unwrapped, "level_capacity", 0))
-            hist = batch_depth_distribution(selected_depths, max_level=max_level)
-            depth_dist = {
-                depth_idx: float(prob)
-                for depth_idx, prob in enumerate(hist.tolist())
-                if prob > 0.0
-            }
+        if stats.selected_depths is not None and stats.selected_depths.numel() > 0:
+            valid = stats.selected_depths >= 1
+            if bool(valid.any().item()):
+                vals = stats.selected_depths[valid]
+                max_l = int(getattr(unwrapped, "cand_max_capacity", 4))
+                hist = torch.bincount(vals.reshape(-1), minlength=max_l + 1).float()
+                hist = hist / hist.sum().clamp(min=1.0)
+                depth_dist = {
+                    idx: float(prob) for idx, prob in enumerate(hist.tolist()) if prob > 0.0
+                }
+
+        hard_iou = 0.0
+        spatial_kl = 0.0
+        eta_bet = 1.0
+        cand_grid = getattr(unwrapped, "candidate_grid", None)
+        if stats.is_split is not None and stats.is_split.numel() > 0:
+            hard_iou = _compute_hard_pairwise_iou(stats.is_split)
+            if stats.p_split is not None and cand_grid is not None:
+                spatial_kl = _compute_depth_stratified_spatial_kl(
+                    stats.p_split, cand_grid.internal_depths
+                )
+            if stats.sigma_between is not None and cand_grid is not None:
+                m_used = int(stats.is_split[0].sum().item())
+                eta_t = compute_exact_tree_knapsack_eta_bet(
+                    stats.sigma_between,
+                    stats.is_split,
+                    cand_grid.level_slices,
+                    m_used,
+                )
+                eta_bet = float(eta_t.mean().item())
+
+        n_eff: float | None = None
+        if stats.pool_weights is not None:
+            pw = stats.pool_weights.to(dtype=torch.float32)  # [B, 4, K]
+            n_eff_t = 1.0 / pw.square().sum(dim=-1).clamp(min=EPS)
+            n_eff = float(n_eff_t.mean().item())
 
         return {
             "loss": float(loss.detach().item()),
             "top1": float(top1.detach().item()),
             "top5": float(top5.detach().item()),
             "depth_distribution": depth_dist,
+            "hard_pairwise_iou": hard_iou,
+            "spatial_kl": spatial_kl,
+            "eta_bet": eta_bet,
+            "n_eff": n_eff,
         }
     finally:
         model.train(was_training)
@@ -320,6 +488,7 @@ def save_checkpoint(
     model: nn.Module,
     optimizer: torch.optim.Optimizer | None = None,
     *,
+    ema: ModelEMA | None = None,
     scheduler: Any = None,
     scaler: torch.amp.GradScaler | None = None,
     epoch: int = 0,
@@ -340,6 +509,8 @@ def save_checkpoint(
         "torch_rng_state": torch.get_rng_state(),
         "extra": extra if extra is not None else {},
     }
+    if ema is not None:
+        payload["ema_state_dict"] = ema.state_dict()
     if optimizer is not None:
         payload["optimizer_state_dict"] = optimizer.state_dict()
     if scheduler is not None:
@@ -359,14 +530,18 @@ def load_checkpoint(
     model: nn.Module,
     optimizer: torch.optim.Optimizer | None = None,
     *,
+    ema: ModelEMA | None = None,
     scheduler: Any = None,
     scaler: torch.amp.GradScaler | None = None,
     map_location: str | torch.device = "cpu",
+    apply_canonical_eval: bool = True,
 ) -> dict[str, Any]:
-    """以 ``weights_only=True`` 加载 Checkpoint 并恢复模型、优化器、调度器、scaler 与 RNG 状态。"""
+    """以 ``weights_only=True`` 加载 Checkpoint（静态 ``persistent=False`` buffer 由模型初始化重建）。"""
     payload = torch.load(Path(path), map_location=map_location, weights_only=True)
     unwrapped = _unwrap_model(model)
-    unwrapped.load_state_dict(payload["model_state_dict"])
+    unwrapped.load_state_dict(payload["model_state_dict"], strict=True)
+    if ema is not None and "ema_state_dict" in payload:
+        ema.load_state_dict(payload["ema_state_dict"])
     if optimizer is not None and "optimizer_state_dict" in payload:
         optimizer.load_state_dict(payload["optimizer_state_dict"])
     if scheduler is not None and "scheduler_state_dict" in payload:
@@ -377,6 +552,8 @@ def load_checkpoint(
         torch.set_rng_state(payload["torch_rng_state"].cpu())
     if torch.cuda.is_available() and "cuda_rng_state_all" in payload:
         torch.cuda.set_rng_state_all([s.cpu() for s in payload["cuda_rng_state_all"]])
+    if apply_canonical_eval and hasattr(unwrapped, "apply_step_schedule"):
+        unwrapped.apply_step_schedule(TrainStepSchedule.canonical_eval())
     return {
         "epoch": int(payload.get("epoch", 0)),
         "step": int(payload.get("step", 0)),
@@ -386,12 +563,18 @@ def load_checkpoint(
 
 
 __all__ = [
+    "ModelEMA",
+    "TrainConfig",
+    "TrainStepSchedule",
     "build_param_groups",
     "build_warmup_cosine_scheduler",
+    "compute_exact_tree_knapsack_eta_bet",
     "configure_cuda",
+    "derive_step_schedule",
     "eval_step",
     "fractal_grad_scaler",
     "load_checkpoint",
     "save_checkpoint",
+    "soft_target_cross_entropy",
     "train_step",
 ]

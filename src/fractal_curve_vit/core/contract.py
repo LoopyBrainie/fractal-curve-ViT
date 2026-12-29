@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Literal
 
@@ -14,31 +15,37 @@ import torch
 
 from fractal_curve_vit.core.constants import (
     CAND_MAX_LEVEL_LIMIT,
+    CAND_MAX_LEVEL_OVERRIDE_LIMIT,
     CAND_MIN_LEVEL_DEFAULT,
     DEFAULT_BASE_PATCH_SIZE,
-    FPN_MAX_LEVELS,
+    DEFAULT_MAX_GRAD_NORM,
+    DEFAULT_MIN_LR_RATIO,
+    DEFAULT_WEIGHT_DECAY,
     GELU_MLP_RATIO,
     HMFT_MIN_IMAGE_SIZE,
     K_COVERAGE_BASE,
     K_DEFAULT_CAP,
     K_MAX_HARD_LIMIT,
     K_MIN_HARD_LIMIT,
-    MAX_LEVEL_CAPACITY,
-    ROPE_PHYS_RATIO,
+    MEASURE_HOMOTOPY_END,
+    SPLITTER_NOISE_END,
+    SPLITTER_NOISE_START,
+    SPLITTER_TEMP_END,
+    SPLITTER_TEMP_START,
     SWIGLU_MLP_RATIO,
     TENSOR_CORE_ALIGNMENT,
     compute_max_level,
 )
 
-SplitterType = Literal["h1ss", "entmax", "uniform"]
-RopeMode = Literal["dual", "axial_2d", "fractal", "none"]
-PoolMode = Literal["cls", "mean", "weighted"]
+SplitterType = Literal["h1ss", "uniform"]
+PoolMode = Literal["cls", "measure"]
 FFNType = Literal["swiglu", "gelu"]
+FrameFiLMMode = Literal["off", "depth_only", "fractal_frame"]
 
-_VALID_SPLITTERS = frozenset({"h1ss", "entmax", "uniform"})
-_VALID_ROPE_MODES = frozenset({"dual", "axial_2d", "fractal", "none"})
-_VALID_POOL_MODES = frozenset({"cls", "mean", "weighted"})
+_VALID_SPLITTERS = frozenset({"h1ss", "uniform"})
+_VALID_POOL_MODES = frozenset({"cls", "measure"})
 _VALID_FFN_TYPES = frozenset({"swiglu", "gelu"})
+_VALID_FRAME_FILM_MODES = frozenset({"off", "depth_only", "fractal_frame"})
 
 
 def _align_up(value: int, multiple: int) -> int:
@@ -47,23 +54,23 @@ def _align_up(value: int, multiple: int) -> int:
 
 def validate_c4_divisibility(
     topo_dim: int,
-    level_capacity: int,
+    l_active: int,
     *,
     context: str = "topological field",
 ) -> int:
     """校验 C4 拓扑子空间整除约束并返回 ``dim_per_subspace``。
 
-    要求：``level_capacity >= 1`` 且 ``topo_dim`` 是 ``2 * level_capacity`` 的正整数倍。
+    要求：``l_active >= 1`` 且 ``topo_dim`` 是 ``2 * l_active`` 的正整数倍。
     """
-    if level_capacity < 1:
-        raise ValueError(f"{context}: level_capacity must be positive, got {level_capacity}")
-    divisor = 2 * level_capacity
+    if l_active < 1:
+        raise ValueError(f"{context}: l_active must be positive, got {l_active}")
+    divisor = 2 * l_active
     if topo_dim < divisor or topo_dim % divisor != 0:
         raise ValueError(
             f"C4 violation in {context}: topo_dim={topo_dim} must be a positive multiple of "
-            f"2 * level_capacity = {divisor}"
+            f"2 * l_active = {divisor}"
         )
-    return topo_dim // level_capacity
+    return topo_dim // l_active
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,26 +83,20 @@ class FractalViTConfig:
     num_classes: int
     channels: int = 3
     base_patch_size: int = DEFAULT_BASE_PATCH_SIZE
-    conv_layers: int = 2
     depth: int = 12
     dropout: float = 0.0
     drop_path_rate: float = 0.0
     pool: PoolMode = "cls"
     ffn_type: FFNType = "swiglu"
-    rope_mode: RopeMode = "dual"
+    rope_phys_ratio: float | None = 0.50
     splitter_type: SplitterType = "h1ss"
-    use_batch_norm: bool = True
-    use_dynamic_weight: bool = False
-    use_embed_rope: bool = False
-    use_pattern_plugin: bool = False
-    use_lca_bias: bool = False
-    use_residual_gate: bool = True
-    use_alpha_modulator: bool = True
-    use_logit_clamp: bool = True
-    use_final_norm: bool = True
-    use_value_ste_gate: bool = True
+    use_divisive_rms: bool = False
+    use_pyramid_conv: bool = False
+    frame_film_mode: FrameFiLMMode = "fractal_frame"
+    use_tree_bias: bool = False
+    use_attn_measure_bias: bool = False
+    align_gelu_variance: bool = False
     enable_nan_grad_hooks: bool = False
-    enable_grad_firewall: bool = False
     # Gate 4 受控消融覆写（默认为 None；非 None 在 derive_static_spec 中校验 T3 硬边界）
     override_mlp_dim: int | None = None
     override_num_tokens_k: int | None = None
@@ -110,18 +111,18 @@ class FractalViTConfig:
 class StaticModelSpec:
     """T2 构造期派生不变量（纯函数由 T1 + T3 导出，下游模块只读使用）。"""
 
-    level_capacity: int
+    l_active: int
     phys_dim: int
     topo_dim: int
     dim_per_subspace: int
-    embed_phys_dim: int
     mlp_dim: int
-    fpn_levels: int
     cand_min_level: int
     cand_max_capacity: int
     uniform_grid_level: int | None
     num_candidates_cap: int
+    num_internal_cap: int
     static_k: int
+    m_budget: int
     rope_grid_scale: float
     drop_path_rates: tuple[float, ...]
 
@@ -134,11 +135,101 @@ class RuntimeDepthSpec:
     active_max_t: torch.Tensor
 
 
+@dataclass(frozen=True, slots=True)
+class TrainConfig:
+    """T1 训练超参数与退火策略唯一配置对象。"""
+
+    total_steps: int
+    warmup_steps: int = 0
+    base_lr: float = 1e-3
+    min_lr_ratio: float = DEFAULT_MIN_LR_RATIO
+    weight_decay: float = DEFAULT_WEIGHT_DECAY
+    max_grad_norm: float = DEFAULT_MAX_GRAD_NORM
+    ema_decay: float = 0.9998
+    override_homotopy_end: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.total_steps < 1:
+            raise ValueError(f"total_steps must be >= 1, got {self.total_steps}")
+        if self.warmup_steps < 0:
+            raise ValueError(f"warmup_steps must be >= 0, got {self.warmup_steps}")
+        if self.base_lr <= 0.0:
+            raise ValueError(f"base_lr must be > 0, got {self.base_lr}")
+        if not (0.0 <= self.min_lr_ratio <= 1.0):
+            raise ValueError(f"min_lr_ratio must be in [0, 1], got {self.min_lr_ratio}")
+        if self.weight_decay < 0.0:
+            raise ValueError(f"weight_decay must be >= 0, got {self.weight_decay}")
+        if self.max_grad_norm <= 0.0:
+            raise ValueError(f"max_grad_norm must be > 0, got {self.max_grad_norm}")
+        if not (0.0 <= self.ema_decay < 1.0):
+            raise ValueError(f"ema_decay must be in [0, 1), got {self.ema_decay}")
+        if self.override_homotopy_end is not None and not (0.0 < self.override_homotopy_end <= 1.0):
+            raise ValueError(
+                f"override_homotopy_end must be in (0, 1], got {self.override_homotopy_end}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class TrainStepSchedule:
+    """T2 单步训练调度派生量（由 ``derive_step_schedule`` 导出）。"""
+
+    progress: float
+    lr_scale: float
+    newton_tau: float
+    noise_scale: float
+    measure_beta: float
+
+    @classmethod
+    def canonical_eval(cls) -> "TrainStepSchedule":
+        """评估态确定性终态调度（``newton_tau=0.3, noise_scale=0.0, measure_beta=1.0``）。"""
+        return cls(
+            progress=1.0,
+            lr_scale=0.0,
+            newton_tau=SPLITTER_TEMP_END,
+            noise_scale=SPLITTER_NOISE_END,
+            measure_beta=1.0,
+        )
+
+
+def derive_step_schedule(step: int, config: TrainConfig) -> TrainStepSchedule:
+    """纯函数 ``T2_step = f_step(step, T1_train, T3)``。"""
+    if step < 0:
+        raise ValueError(f"step must be >= 0, got {step}")
+    denom = max(config.total_steps - 1, 1)
+    progress = min(1.0, max(0.0, float(step) / float(denom)))
+
+    if config.warmup_steps > 0 and step < config.warmup_steps:
+        lr_scale = float(step + 1) / float(config.warmup_steps)
+    elif step >= config.total_steps:
+        lr_scale = float(config.min_lr_ratio)
+    else:
+        decay_steps = max(1, config.total_steps - config.warmup_steps)
+        decay_prog = float(step - config.warmup_steps) / float(decay_steps)
+        cosine = 0.5 * (1.0 + math.cos(math.pi * decay_prog))
+        lr_scale = float(config.min_lr_ratio + (1.0 - config.min_lr_ratio) * cosine)
+
+    newton_tau = SPLITTER_TEMP_START + (SPLITTER_TEMP_END - SPLITTER_TEMP_START) * progress
+    noise_scale = SPLITTER_NOISE_START + (SPLITTER_NOISE_END - SPLITTER_NOISE_START) * progress
+    homotopy_end = (
+        MEASURE_HOMOTOPY_END
+        if config.override_homotopy_end is None
+        else config.override_homotopy_end
+    )
+    measure_beta = min(1.0, progress / homotopy_end)
+    return TrainStepSchedule(
+        progress=progress,
+        lr_scale=lr_scale,
+        newton_tau=float(newton_tau),
+        noise_scale=float(noise_scale),
+        measure_beta=float(measure_beta),
+    )
+
+
 def derive_static_spec(config: FractalViTConfig) -> StaticModelSpec:
     """纯函数 ``T2_static = f_static(T1, T3)``，构造期唯一校验与派生源。"""
-    level_cap = MAX_LEVEL_CAPACITY
-    max_cand_allowed = min(level_cap, CAND_MAX_LEVEL_LIMIT)
     cand_min = CAND_MIN_LEVEL_DEFAULT
+    max_cand_default = CAND_MAX_LEVEL_LIMIT
+    max_cand_override = CAND_MAX_LEVEL_OVERRIDE_LIMIT
 
     if config.dim < 1 or config.heads < 1 or config.dim_head < 1 or config.num_classes < 1:
         raise ValueError(
@@ -148,8 +239,6 @@ def derive_static_spec(config: FractalViTConfig) -> StaticModelSpec:
         )
     if config.channels < 1:
         raise ValueError(f"channels must be positive, got {config.channels}")
-    if config.conv_layers < 1:
-        raise ValueError(f"conv_layers must be positive, got {config.conv_layers}")
 
     patch = config.base_patch_size
     max_patch = HMFT_MIN_IMAGE_SIZE // (1 << cand_min)
@@ -173,50 +262,114 @@ def derive_static_spec(config: FractalViTConfig) -> StaticModelSpec:
         raise ValueError(
             f"ffn_type must be one of {sorted(_VALID_FFN_TYPES)}, got {config.ffn_type!r}"
         )
-    if config.rope_mode not in _VALID_ROPE_MODES:
-        raise ValueError(
-            f"rope_mode must be one of {sorted(_VALID_ROPE_MODES)}, got {config.rope_mode!r}"
-        )
     if config.splitter_type not in _VALID_SPLITTERS:
         raise ValueError(
             f"splitter_type must be one of {sorted(_VALID_SPLITTERS)}, got {config.splitter_type!r}"
         )
+    if config.frame_film_mode not in _VALID_FRAME_FILM_MODES:
+        raise ValueError(
+            f"frame_film_mode must be one of {sorted(_VALID_FRAME_FILM_MODES)}, "
+            f"got {config.frame_film_mode!r}"
+        )
 
-    # 1. RoPE 维度拆分（dim_head 级）与 C4 校验
-    if config.rope_mode == "none":
+    # 1. splitter_type × override_* 互斥与 T3 硬边界校验（先派生 l_active 供 C4 使用）
+    if config.splitter_type == "uniform":
+        if config.override_num_tokens_k is not None:
+            raise ValueError("override_num_tokens_k is forbidden when splitter_type='uniform'")
+        if config.override_cand_max_level is not None:
+            raise ValueError("override_cand_max_level is forbidden when splitter_type='uniform'")
+        grid_lv = (
+            max_cand_default
+            if config.override_uniform_grid_level is None
+            else config.override_uniform_grid_level
+        )
+        if not (1 <= grid_lv <= max_cand_override):
+            raise ValueError(
+                f"override_uniform_grid_level={grid_lv} must be in [1, {max_cand_override}]"
+            )
+        uniform_grid_level: int | None = grid_lv
+        cand_max_capacity = grid_lv
+        l_active = grid_lv
+        num_candidates_cap = 1 << (2 * grid_lv)
+        num_internal_cap = 0
+        static_k = num_candidates_cap
+    else:
+        if config.override_uniform_grid_level is not None:
+            raise ValueError(
+                "override_uniform_grid_level is only valid when splitter_type='uniform'"
+            )
+        uniform_grid_level = None
+        cand_max_capacity = (
+            max_cand_default
+            if config.override_cand_max_level is None
+            else config.override_cand_max_level
+        )
+        if not (cand_min <= cand_max_capacity <= max_cand_override):
+            raise ValueError(
+                f"override_cand_max_level={cand_max_capacity} must be in "
+                f"[{cand_min}, {max_cand_override}]"
+            )
+        l_active = cand_max_capacity
+        num_candidates_cap = sum(
+            1 << (2 * lv) for lv in range(cand_min, cand_max_capacity + 1)
+        )
+        num_internal_cap = sum(
+            1 << (2 * lv) for lv in range(cand_min, cand_max_capacity)
+        )
+        max_leaves = 1 << (2 * cand_max_capacity)
+        if config.override_num_tokens_k is None:
+            raw_k = min(K_DEFAULT_CAP, max_leaves)
+            # 向下对齐至 K = 4 + 3m
+            static_k = 4 + ((max(raw_k, K_MIN_HARD_LIMIT) - 4) // 3) * 3
+            static_k = max(K_MIN_HARD_LIMIT, min(static_k, max_leaves))
+        else:
+            k_min = K_MIN_HARD_LIMIT
+            k_max = min(K_MAX_HARD_LIMIT, max_leaves)
+            if not (k_min <= config.override_num_tokens_k <= k_max):
+                raise ValueError(
+                    f"override_num_tokens_k={config.override_num_tokens_k} must be in "
+                    f"[{k_min}, {k_max}]"
+                )
+            static_k = config.override_num_tokens_k
+
+    if (static_k - 4) % 3 != 0:
+        raise ValueError(
+            f"Constructive quadtree requires (K - 4) % 3 == 0, got K={static_k}"
+        )
+    m_budget = (static_k - 4) // 3
+
+    # 2. RoPE 维度拆分（rope_phys_ratio）与 C4 校验
+    ratio = config.rope_phys_ratio
+    if ratio is None:
         phys_dim, topo_dim, dim_per_subspace = 0, 0, 0
-    elif config.rope_mode == "axial_2d":
-        phys_dim, topo_dim, dim_per_subspace = config.dim_head, 0, 0
-        if phys_dim < 4 or phys_dim % 4 != 0:
-            raise ValueError(
-                f"axial_2d requires dim_head to be a positive multiple of 4, got {config.dim_head}"
+    else:
+        if not (0.0 <= ratio <= 1.0):
+            raise ValueError(f"rope_phys_ratio must be in [0.0, 1.0] or None, got {ratio}")
+        if ratio == 1.0:
+            phys_dim, topo_dim, dim_per_subspace = config.dim_head, 0, 0
+            if phys_dim < 4 or phys_dim % 4 != 0:
+                raise ValueError(
+                    "rope_phys_ratio=1.0 requires dim_head to be a positive multiple of 4, "
+                    f"got {config.dim_head}"
+                )
+        elif ratio == 0.0:
+            phys_dim, topo_dim = 0, config.dim_head
+            dim_per_subspace = validate_c4_divisibility(
+                topo_dim, l_active, context="ManifoldNativeAttention.topo"
             )
-    elif config.rope_mode == "fractal":
-        phys_dim = int(round(config.dim_head * ROPE_PHYS_RATIO))
-        topo_dim = config.dim_head - phys_dim
-        dim_per_subspace = validate_c4_divisibility(
-            topo_dim, level_cap, context="ManifoldNativeAttention.fractal"
-        )
-    else:  # dual
-        phys_dim = int(round(config.dim_head * ROPE_PHYS_RATIO))
-        topo_dim = config.dim_head - phys_dim
-        if phys_dim < 4 or phys_dim % 4 != 0:
-            raise ValueError(
-                "dual rope requires physical field dim to be a positive multiple of 4, "
-                f"got {phys_dim}"
+        else:
+            phys_dim = int(round(config.dim_head * ratio))
+            topo_dim = config.dim_head - phys_dim
+            if phys_dim < 4 or phys_dim % 4 != 0:
+                raise ValueError(
+                    "dual rope requires physical field dim to be a positive multiple of 4, "
+                    f"got {phys_dim} (dim_head={config.dim_head}, rope_phys_ratio={ratio})"
+                )
+            dim_per_subspace = validate_c4_divisibility(
+                topo_dim, l_active, context="ManifoldNativeAttention.dual"
             )
-        dim_per_subspace = validate_c4_divisibility(
-            topo_dim, level_cap, context="ManifoldNativeAttention.dual"
-        )
 
-    # embedding 级物理场切分（供 PatchEmbed 使用，与 per-head phys_dim 区分）
-    embed_phys_dim = int(round(config.dim * ROPE_PHYS_RATIO))
-    if config.use_embed_rope:
-        validate_c4_divisibility(
-            config.dim - embed_phys_dim, level_cap, context="PatchEmbed.rope_fractal"
-        )
-
-    # 2. Gate 4: override_mlp_dim 派生与校验（禁止静默向上对齐）
+    # 3. Gate 4: override_mlp_dim 派生与校验（禁止静默向上对齐）
     if config.override_mlp_dim is None:
         if config.ffn_type == "swiglu":
             mlp_dim = _align_up(int(config.dim * SWIGLU_MLP_RATIO), TENSOR_CORE_ALIGNMENT)
@@ -234,64 +387,6 @@ def derive_static_spec(config: FractalViTConfig) -> StaticModelSpec:
             )
         mlp_dim = config.override_mlp_dim
 
-    # 3. splitter_type × override_* 3×4 互斥与 T3 硬边界校验
-    if config.splitter_type == "uniform":
-        if config.override_num_tokens_k is not None:
-            raise ValueError(
-                "override_num_tokens_k is forbidden when splitter_type='uniform'"
-            )
-        if config.override_cand_max_level is not None:
-            raise ValueError(
-                "override_cand_max_level is forbidden when splitter_type='uniform'"
-            )
-        grid_lv = (
-            max_cand_allowed
-            if config.override_uniform_grid_level is None
-            else config.override_uniform_grid_level
-        )
-        if not (1 <= grid_lv <= max_cand_allowed):
-            raise ValueError(
-                f"override_uniform_grid_level={grid_lv} must be in [1, {max_cand_allowed}]"
-            )
-        uniform_grid_level: int | None = grid_lv
-        cand_max_capacity = grid_lv
-        num_candidates_cap = 1 << (2 * grid_lv)
-        static_k = num_candidates_cap
-    else:
-        if config.override_uniform_grid_level is not None:
-            raise ValueError(
-                "override_uniform_grid_level is only valid when splitter_type='uniform'"
-            )
-        uniform_grid_level = None
-        cand_max_capacity = (
-            max_cand_allowed
-            if config.override_cand_max_level is None
-            else config.override_cand_max_level
-        )
-        if not (cand_min <= cand_max_capacity <= max_cand_allowed):
-            raise ValueError(
-                f"override_cand_max_level={cand_max_capacity} must be in "
-                f"[{cand_min}, {max_cand_allowed}]"
-            )
-        num_candidates_cap = sum(
-            1 << (2 * lv) for lv in range(cand_min, cand_max_capacity + 1)
-        )
-        if config.override_num_tokens_k is None:
-            raw_k = int(num_candidates_cap * K_COVERAGE_BASE)
-            static_k = max(
-                min(K_MIN_HARD_LIMIT, num_candidates_cap),
-                min(K_DEFAULT_CAP, raw_k),
-            )
-        else:
-            k_min = min(K_MIN_HARD_LIMIT, num_candidates_cap)
-            k_max = min(K_MAX_HARD_LIMIT, num_candidates_cap)
-            if not (k_min <= config.override_num_tokens_k <= k_max):
-                raise ValueError(
-                    f"override_num_tokens_k={config.override_num_tokens_k} must be in "
-                    f"[{k_min}, {k_max}]"
-                )
-            static_k = config.override_num_tokens_k
-
     # 4. DropPath 线性递增序列
     if config.depth == 0:
         drop_path_rates: tuple[float, ...] = ()
@@ -302,29 +397,20 @@ def derive_static_spec(config: FractalViTConfig) -> StaticModelSpec:
             config.drop_path_rate * i / (config.depth - 1) for i in range(config.depth)
         )
 
-    if config.splitter_type == "uniform":
-        fpn_levels = 1
-    else:
-        fpn_levels = min(
-            config.conv_layers,
-            FPN_MAX_LEVELS,
-            cand_max_capacity - cand_min + 1,
-        )
-
     return StaticModelSpec(
-        level_capacity=level_cap,
+        l_active=l_active,
         phys_dim=phys_dim,
         topo_dim=topo_dim,
         dim_per_subspace=dim_per_subspace,
-        embed_phys_dim=embed_phys_dim,
         mlp_dim=mlp_dim,
-        fpn_levels=fpn_levels,
         cand_min_level=cand_min,
         cand_max_capacity=cand_max_capacity,
         uniform_grid_level=uniform_grid_level,
         num_candidates_cap=num_candidates_cap,
+        num_internal_cap=num_internal_cap,
         static_k=static_k,
-        rope_grid_scale=float(1 << level_cap),
+        m_budget=m_budget,
+        rope_grid_scale=float(1 << cand_max_capacity),
         drop_path_rates=drop_path_rates,
     )
 
@@ -346,20 +432,20 @@ def derive_runtime_depth(
         raise ValueError(
             f"Input image min side ({min_side}) < HMFT_MIN_IMAGE_SIZE ({HMFT_MIN_IMAGE_SIZE})"
         )
-    l_img_val = min(
-        static_spec.level_capacity,
-        compute_max_level(
-            (height, width),
-            base_patch_size,
-            max_level_limit=static_spec.level_capacity,
-        ),
-    )
-    l_img_t = torch.tensor(l_img_val, dtype=torch.long, device=device)
     upper = (
         static_spec.uniform_grid_level
         if static_spec.uniform_grid_level is not None
         else static_spec.cand_max_capacity
     )
+    l_img_val = min(
+        upper,
+        compute_max_level(
+            (height, width),
+            base_patch_size,
+            max_level_limit=upper,
+        ),
+    )
+    l_img_t = torch.tensor(l_img_val, dtype=torch.long, device=device)
     active_max_t = l_img_t.clamp(min=static_spec.cand_min_level, max=upper)
     return RuntimeDepthSpec(l_img_t=l_img_t, active_max_t=active_max_t)
 
@@ -372,17 +458,21 @@ def vit_baseline_config(
     *,
     channels: int = 3,
     base_patch_size: int = DEFAULT_BASE_PATCH_SIZE,
-    conv_layers: int = 2,
     depth: int = 12,
-    use_batch_norm: bool = True,
     override_uniform_grid_level: int | None = None,
     override_mlp_dim: int | None = None,
-    rope_mode: RopeMode = "none",
-    ffn_type: FFNType = "gelu",
+    rope_phys_ratio: float | None = 1.0,
+    ffn_type: FFNType = "swiglu",
+    use_divisive_rms: bool = False,
+    use_pyramid_conv: bool = False,
+    frame_film_mode: FrameFiLMMode = "off",
+    use_tree_bias: bool = False,
+    use_attn_measure_bias: bool = False,
+    align_gelu_variance: bool = False,
     drop_path_rate: float = 0.0,
     dropout: float = 0.0,
 ) -> FractalViTConfig:
-    """标准 2 幂均匀网格 ViT 基线预设（关闭全部创新开关）。"""
+    """Track A 同壳 2 幂均匀网格基线预设（默认 ``rope_phys_ratio=1.0``，带物理 2D RoPE）。"""
     return FractalViTConfig(
         dim=dim,
         heads=heads,
@@ -390,22 +480,19 @@ def vit_baseline_config(
         num_classes=num_classes,
         channels=channels,
         base_patch_size=base_patch_size,
-        conv_layers=conv_layers,
         depth=depth,
         pool="cls",
         dropout=dropout,
         drop_path_rate=drop_path_rate,
         ffn_type=ffn_type,
-        rope_mode=rope_mode,
+        rope_phys_ratio=rope_phys_ratio,
         splitter_type="uniform",
-        use_batch_norm=use_batch_norm,
-        use_pattern_plugin=False,
-        use_lca_bias=False,
-        use_residual_gate=False,
-        use_alpha_modulator=False,
-        use_logit_clamp=False,
-        use_final_norm=True,
-        use_value_ste_gate=False,
+        use_divisive_rms=use_divisive_rms,
+        use_pyramid_conv=use_pyramid_conv,
+        frame_film_mode=frame_film_mode,
+        use_tree_bias=use_tree_bias,
+        use_attn_measure_bias=use_attn_measure_bias,
+        align_gelu_variance=align_gelu_variance,
         enable_nan_grad_hooks=False,
         override_mlp_dim=override_mlp_dim,
         override_uniform_grid_level=override_uniform_grid_level,
@@ -420,25 +507,23 @@ def fractal_vit_config(
     *,
     channels: int = 3,
     base_patch_size: int = DEFAULT_BASE_PATCH_SIZE,
-    conv_layers: int = 2,
     depth: int = 12,
-    use_batch_norm: bool = True,
-    use_dynamic_weight: bool = False,
-    use_embed_rope: bool = False,
     override_mlp_dim: int | None = None,
     override_cand_max_level: int | None = None,
     override_num_tokens_k: int | None = None,
     splitter_type: SplitterType = "h1ss",
-    rope_mode: RopeMode = "dual",
+    rope_phys_ratio: float | None = 0.50,
     pool: PoolMode = "cls",
     ffn_type: FFNType = "swiglu",
+    use_divisive_rms: bool = False,
+    use_pyramid_conv: bool = False,
+    frame_film_mode: FrameFiLMMode = "fractal_frame",
+    use_tree_bias: bool = False,
+    use_attn_measure_bias: bool = False,
+    align_gelu_variance: bool = False,
     drop_path_rate: float = 0.0,
     dropout: float = 0.0,
-    use_pattern_plugin: bool = False,
-    use_lca_bias: bool = False,
-    use_value_ste_gate: bool = True,
     enable_nan_grad_hooks: bool = False,
-    enable_grad_firewall: bool = False,
 ) -> FractalViTConfig:
     """完整 ``FractalCurveViT`` 实验预设。"""
     return FractalViTConfig(
@@ -448,26 +533,20 @@ def fractal_vit_config(
         num_classes=num_classes,
         channels=channels,
         base_patch_size=base_patch_size,
-        conv_layers=conv_layers,
         depth=depth,
         pool=pool,
         dropout=dropout,
         drop_path_rate=drop_path_rate,
         ffn_type=ffn_type,
-        rope_mode=rope_mode,
+        rope_phys_ratio=rope_phys_ratio,
         splitter_type=splitter_type,
-        use_batch_norm=use_batch_norm,
-        use_dynamic_weight=use_dynamic_weight,
-        use_embed_rope=use_embed_rope,
-        use_pattern_plugin=use_pattern_plugin,
-        use_lca_bias=use_lca_bias,
-        use_residual_gate=True,
-        use_alpha_modulator=True,
-        use_logit_clamp=True,
-        use_final_norm=True,
-        use_value_ste_gate=use_value_ste_gate,
+        use_divisive_rms=use_divisive_rms,
+        use_pyramid_conv=use_pyramid_conv,
+        frame_film_mode=frame_film_mode,
+        use_tree_bias=use_tree_bias,
+        use_attn_measure_bias=use_attn_measure_bias,
+        align_gelu_variance=align_gelu_variance,
         enable_nan_grad_hooks=enable_nan_grad_hooks,
-        enable_grad_firewall=enable_grad_firewall,
         override_mlp_dim=override_mlp_dim,
         override_num_tokens_k=override_num_tokens_k,
         override_cand_max_level=override_cand_max_level,
@@ -477,13 +556,16 @@ def fractal_vit_config(
 __all__ = [
     "FFNType",
     "FractalViTConfig",
+    "FrameFiLMMode",
     "PoolMode",
-    "RopeMode",
     "RuntimeDepthSpec",
     "SplitterType",
     "StaticModelSpec",
+    "TrainConfig",
+    "TrainStepSchedule",
     "derive_runtime_depth",
     "derive_static_spec",
+    "derive_step_schedule",
     "fractal_vit_config",
     "validate_c4_divisibility",
     "vit_baseline_config",

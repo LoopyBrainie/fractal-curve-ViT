@@ -1,130 +1,115 @@
-"""FractalCurveViT 主模型与分类头（三级变量契约唯一构造入口）。
+"""Stage 6 & L4 唯一编排根: ``FractalCurveViT`` 与 ``RadonNikodymMeasurePool``。
 
-数据流::
-
-    runtime = derive_runtime_depth(H, W, base_patch_size, static_spec, device)
-    shared_features = SharedConv(images)
-    [静态满容量候选池 + 纯张量 active_cand_mask 屏蔽 d > active_max_t]
-    PatchEmbed.forward_tensors(images, sel_boxes, sel_depths, ref_max_level=active_max_t)
-    tokens = inject_cls(embedded.tokens)
-    [可选] pattern_encoder (仅作用于掩码后的 patch tokens [:, 1:], padding 排尾)
-    hidden = blocks(tokens, levels_info, mask, lca_bias, value_ste_gate)
-    hidden = final_norm(hidden)
-    features = pool(hidden)
-    logits = clamp(head(features), -LOGIT_CLAMP_BOUND, LOGIT_CLAMP_BOUND) * M(H, H_max=active_max_t)
+统一数据流（零图断裂、零热路径同步、FP32 数值岛）：
+1. ``patch_embed(images, cand_grid, active_max_t)`` -> ``(x_all, polar_stats, sigma_between)``
+2. ``splitter(raw_scores, cand_grid, active_internal_mask, m_eff)`` -> ``SplitDecision``
+3. 复用块外单次预计算的 340 候选静态几何 ``static_cand_geom``（``persistent=False``）
+4. [仅训练期 & 非 uniform & 内部预算] ``blocks[0].probe_child_weights(...)`` (``@torch.no_grad()``)
+5. [仅训练期 & 非 uniform & 内部预算] ``attach_ste2c_counterfactual(x_all, decision, w_ch, cand_grid)``
+6. ``blocks[0..L-1](tokens, leaf_geom, attention_mask, tree_dist)``
+7. FP32 分类头：``pool="cls"``（``final_norm -> hidden[:, 0]``）或
+   ``pool="measure"``（``RadonNikodymMeasurePool -> fc_norm``）-> FP32 ``Linear(D, C)``
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+import math
+from dataclasses import dataclass
 
 import torch
-from torch import nn
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import Tensor
 
 from fractal_curve_vit.core.constants import (
     EMBEDDING_INIT_STD,
-    HMFT_MIN_IMAGE_SIZE,
-    LOGIT_CLAMP_BOUND,
-    PROB_EPSILON,
-    compute_max_level,
+    EPS,
+    ROPE_CARTESIAN_THETA,
 )
 from fractal_curve_vit.core.contract import (
     FractalViTConfig,
     PoolMode,
     SplitterType,
+    TrainStepSchedule,
     derive_runtime_depth,
     derive_static_spec,
     fractal_vit_config,
     vit_baseline_config,
 )
-from fractal_curve_vit.core.levels_info import LevelsInfo, hilbert_index
-from fractal_curve_vit.models.alpha_modulator import AlphaModulator
-from fractal_curve_vit.models.fractal_path import (
-    compact_valid_order,
-    hilbert_order_from_boxes,
-    lca_attention_bias,
+from fractal_curve_vit.models.fractal_path import FractalGeometry, tree_geodesic_distance
+from fractal_curve_vit.models.fractal_rope import Cartesian2DRoPE
+from fractal_curve_vit.models.hilbert_splitter import (
+    HilbertOptimalSplitter,
+    SplitDecision,
+    attach_ste2c_counterfactual,
 )
-from fractal_curve_vit.models.hilbert_entmax import HilbertOrderedEntmaxSplitter
-from fractal_curve_vit.models.hilbert_splitter import HilbertOptimalSplitter
 from fractal_curve_vit.models.manifold_attention import attention_mask_from_depths
 from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
-from fractal_curve_vit.models.pattern_encoder import HilbertPatternEncoder
 from fractal_curve_vit.models.quadtree_candidates import (
     QuadtreeCandidateGrid,
     RegionScorer,
     UniformGridGenerator,
-    extract_candidate_features,
 )
 from fractal_curve_vit.models.transformer_block import FractalTransformerBlock
 
 
 @dataclass
 class TrainingStats:
-    """训练器读取的输出。``num_tokens``（有效 patch 数，不含 CLS）与 ``depth_used`` 保持为张量。"""
+    """训练器与 ``eval_step`` 读取的统一输出契约。"""
 
-    logits: torch.Tensor
-    num_tokens: torch.Tensor
-    depth_used: torch.Tensor
-    depth_distribution: dict
-    features: torch.Tensor
-    transformer_tokens: torch.Tensor
-    shared_features: torch.Tensor | None = None
-    auxiliary_outputs: dict | None = None
-    selected_depths: torch.Tensor | None = None
+    logits: Tensor
+    num_tokens: Tensor
+    depth_used: Tensor
+    features: Tensor
+    transformer_tokens: Tensor
+    selected_depths: Tensor | None = None
+    is_split: Tensor | None = None
+    sigma_between: Tensor | None = None
+    p_split: Tensor | None = None
+    pool_weights: Tensor | None = None
 
 
-class LogitsClamp(nn.Module):
-    """把分类 logit 限制在 ``[-bound, bound]``。默认 bound 是 ``LOGIT_CLAMP_BOUND``。"""
+class RadonNikodymMeasurePool(nn.Module):
+    """4 组球面低秩 Radon-Nikodym 对数测度池化（零初始化 ``W_2: r_pool -> 4``，``mean(dim=1)``）。"""
 
-    def __init__(self, bound: float = LOGIT_CLAMP_BOUND) -> None:
+    def __init__(self, dim: int, num_groups: int = 4) -> None:
         super().__init__()
-        self.bound = bound
+        self.dim = dim
+        self.num_groups = num_groups
+        self.r_pool = min(32, max(8, dim // 8))
+        self.w1 = nn.Linear(dim, self.r_pool, bias=False)
+        self.w2 = nn.Linear(self.r_pool, num_groups, bias=False)
+        nn.init.zeros_(self.w2.weight)
+        self.fc_norm = nn.RMSNorm(dim)
 
-    def forward(self, logits: torch.Tensor) -> torch.Tensor:
-        return logits.clamp(min=-self.bound, max=self.bound)
-
-
-def pool_tokens(
-    tokens: torch.Tensor,
-    depths: torch.Tensor,
-    mode: str,
-    split_probs: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """把 ``[B, 1+K, D]`` 收成 ``[B, D]``。"""
-    if mode == "cls":
-        return tokens[:, 0]
-    if mode == "mean":
-        if tokens.shape[1] <= 1:
-            return tokens[:, 0]
-        patch_tokens = tokens[:, 1:]
-        valid = (depths[:, 1:] >= 0).to(dtype=tokens.dtype).unsqueeze(-1)
-        denom = valid.sum(dim=1).clamp(min=1)
-        return (patch_tokens * valid).sum(dim=1) / denom
-    if mode == "weighted":
-        if split_probs is None:
-            raise ValueError("pool='weighted' requires split_probs")
-        if tokens.shape[1] <= 1:
-            return tokens[:, 0]
-        patch_tokens = tokens[:, 1:]
-        patch_depths = depths[:, 1:]
-        if split_probs.shape[1] == tokens.shape[1]:
-            patch_probs = split_probs[:, 1:]
-        elif split_probs.shape[1] == patch_tokens.shape[1]:
-            patch_probs = split_probs
-        else:
-            raise ValueError(
-                f"split_probs length {split_probs.shape[1]} must match tokens {tokens.shape[1]} "
-                f"or patch tokens {patch_tokens.shape[1]}"
-            )
-        valid = (patch_depths >= 0).to(dtype=tokens.dtype)
-        w = patch_probs.to(dtype=tokens.dtype) * valid
-        w = w / w.sum(dim=1, keepdim=True).clamp(min=PROB_EPSILON)
-        return (patch_tokens * w.unsqueeze(-1)).sum(dim=1)
-    raise ValueError(f"pool must be 'cls', 'mean' or 'weighted', got {mode!r}")
+    def forward(
+        self,
+        tokens: Tensor,
+        leaf_depths: Tensor,
+        measure_beta: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """返回 ``(pooled [B, D], pool_weights [B, 4, K])``（权重保持 FP32 供 ``N_eff`` 使用）。"""
+        valid = leaf_depths >= 1
+        with torch.amp.autocast(device_type=tokens.device.type, enabled=False):
+            t32 = tokens.to(dtype=torch.float32)
+            s = self.w2(F.silu(self.w1(t32)))  # [B, K, G]
+            beta = measure_beta.to(device=tokens.device, dtype=torch.float32)
+            d_f = leaf_depths.clamp(min=0).to(dtype=torch.float32).unsqueeze(-1)
+            logits = s - beta * d_f * math.log(4.0)
+            logits = logits.masked_fill(~valid.unsqueeze(-1), -1e9)
+            weights = F.softmax(logits, dim=1)  # [B, K, G]
+            weights = weights * valid.to(dtype=torch.float32).unsqueeze(-1)
+            weights = weights / weights.sum(dim=1, keepdim=True).clamp(min=EPS)
+            # [B, G, K] @ [B, K, D] -> [B, G, D] -> mean(dim=1) -> [B, D]
+            pool_w = weights.transpose(1, 2)  # [B, G, K]
+            grouped = torch.matmul(pool_w, t32)  # [B, G, D]
+            pooled = grouped.mean(dim=1)  # [B, D]
+        out = self.fc_norm(pooled.to(dtype=tokens.dtype))
+        return out, pool_w
 
 
 class FractalCurveViT(nn.Module):
-    """分形曲线 Vision Transformer（唯一构造入口：``FractalCurveViT(config)``）。"""
+    """分形曲线 Vision Transformer（L4 唯一编排根）。"""
 
     def __init__(self, config: FractalViTConfig) -> None:
         super().__init__()
@@ -135,60 +120,68 @@ class FractalCurveViT(nn.Module):
         self.dim = config.dim
         self.depth = config.depth
         self.pool: PoolMode = config.pool
-        self.level_capacity = static_spec.level_capacity
+        self.l_active = static_spec.l_active
         self.cand_min_level = static_spec.cand_min_level
         self.cand_max_capacity = static_spec.cand_max_capacity
         self.splitter_type: SplitterType = config.splitter_type
         self.static_k = static_spec.static_k
-        self.use_value_ste_gate = config.use_value_ste_gate
+        self.m_budget = static_spec.m_budget
+        self.use_tree_bias = config.use_tree_bias
         self.enable_nan_grad_hooks = config.enable_nan_grad_hooks
 
-        # 独占构造并持有 HilbertNativePatchEmbed（统一由主模型管理 NaN hooks，避免重复挂载）
-        self.patch_embed = HilbertNativePatchEmbed(
-            replace(config, enable_nan_grad_hooks=False), static_spec
-        )
+        # Stage 1: Patchify / Stem + 精确黎曼金字塔 + 32 态 FractalFrameFiLM
+        self.patch_embed = HilbertNativePatchEmbed(config, static_spec)
 
-        self.cls_token = nn.Parameter(torch.empty(1, 1, config.dim))
-        nn.init.normal_(self.cls_token, std=EMBEDDING_INIT_STD)
-        self.pattern_encoder = (
-            HilbertPatternEncoder(config.dim) if config.use_pattern_plugin else None
-        )
-        self.use_lca_bias = config.use_lca_bias
-
-        # 候选网格 / 打分头 / 分割器（静态满容量）
+        # Stage 2: 候选网格 / RegionScorer / 构造性四叉树划分器
+        self.uniform_grid: UniformGridGenerator | None = None
         self.candidate_grid: QuadtreeCandidateGrid | None = None
         self.region_scorer: RegionScorer | None = None
-        self.uniform_grid: UniformGridGenerator | None = None
-        self.candidate_splitter: HilbertOptimalSplitter | HilbertOrderedEntmaxSplitter | None = None
+        self.candidate_splitter: HilbertOptimalSplitter | None = None
 
         if config.splitter_type == "uniform":
             assert static_spec.uniform_grid_level is not None
-            self.uniform_grid = UniformGridGenerator(
-                grid_level=static_spec.uniform_grid_level,
-                level_capacity=static_spec.level_capacity,
-            )
-        elif config.splitter_type == "h1ss":
+            self.uniform_grid = UniformGridGenerator(grid_level=static_spec.uniform_grid_level)
+            active_grid = self.uniform_grid.grid
+        else:
             self.candidate_grid = QuadtreeCandidateGrid(
                 min_level=static_spec.cand_min_level,
                 max_capacity=static_spec.cand_max_capacity,
-                level_capacity=static_spec.level_capacity,
             )
             self.region_scorer = RegionScorer(
                 dim=config.dim,
                 min_level=static_spec.cand_min_level,
                 max_capacity=static_spec.cand_max_capacity,
             )
-            self.candidate_splitter = HilbertOptimalSplitter(k=static_spec.static_k)
-        else:  # entmax
-            self.candidate_grid = QuadtreeCandidateGrid(
-                min_level=static_spec.cand_min_level,
-                max_capacity=static_spec.cand_max_capacity,
-                level_capacity=static_spec.level_capacity,
+            self.candidate_splitter = HilbertOptimalSplitter(
+                k=static_spec.static_k, m_budget=static_spec.m_budget
             )
-            self.candidate_splitter = HilbertOrderedEntmaxSplitter(
-                dim=config.dim, enable_grad_firewall=config.enable_grad_firewall
-            )
+            active_grid = self.candidate_grid
 
+        # Stage 4: 块外单次预计算 340 候选静态几何（persistent=False buffer）
+        phys_half = static_spec.phys_dim // 2
+        if static_spec.phys_dim > 0:
+            rope_phys = Cartesian2DRoPE(dim=static_spec.phys_dim, theta=ROPE_CARTESIAN_THETA)
+            cos_phi, sin_phi = rope_phys.precompute(
+                active_grid.cx_cy,
+                depths=active_grid.depths,
+                grid_scale=static_spec.rope_grid_scale,
+            )
+        else:
+            cos_phi = torch.ones(active_grid.num_candidates, 0, dtype=torch.float32)
+            sin_phi = torch.zeros(active_grid.num_candidates, 0, dtype=torch.float32)
+
+        self.register_buffer("geom_cx_cy", active_grid.cx_cy.clone(), persistent=False)
+        self.register_buffer("geom_cos_phi", cos_phi.clone(), persistent=False)
+        self.register_buffer("geom_sin_phi", sin_phi.clone(), persistent=False)
+        self.register_buffer(
+            "geom_q_loc",
+            active_grid.paths[:, : static_spec.l_active].clone(),
+            persistent=False,
+        )
+        self.register_buffer("geom_depths", active_grid.depths.clone(), persistent=False)
+        self.register_buffer("geom_root_id", active_grid.root_id.clone(), persistent=False)
+
+        # Stage 5: 无偏置主干
         self.blocks = nn.ModuleList(
             [
                 FractalTransformerBlock(
@@ -196,28 +189,41 @@ class FractalCurveViT(nn.Module):
                     heads=config.heads,
                     dim_head=config.dim_head,
                     static_spec=static_spec,
+                    num_layers=max(1, config.depth),
                     dropout=config.dropout,
                     drop_path=static_spec.drop_path_rates[i],
                     ffn_type=config.ffn_type,
-                    rope_mode=config.rope_mode,
-                    use_residual_gate=config.use_residual_gate,
-                    use_value_ste_gate=config.use_value_ste_gate,
+                    use_tree_bias=config.use_tree_bias,
+                    use_attn_measure_bias=config.use_attn_measure_bias,
+                    align_gelu_variance=config.align_gelu_variance,
                 )
                 for i in range(config.depth)
             ]
         )
-        self.norm: nn.Module = nn.LayerNorm(config.dim) if config.use_final_norm else nn.Identity()
+
+        # Stage 6: 池化与 FP32 分类头（cls 独占 cls_token；measure 独占持久化 measure_beta）
+        if config.pool == "cls":
+            self.cls_token: nn.Parameter | None = nn.Parameter(torch.empty(1, 1, config.dim))
+            nn.init.normal_(self.cls_token, std=1.0)
+            self.final_norm: nn.Module = nn.RMSNorm(config.dim)
+            self.measure_pool: RadonNikodymMeasurePool | None = None
+        else:
+            self.cls_token = None
+            self.final_norm = nn.Identity()
+            self.measure_pool = RadonNikodymMeasurePool(config.dim, num_groups=4)
+            self.register_buffer(
+                "measure_beta",
+                torch.tensor(0.0, dtype=torch.float32),
+                persistent=True,
+            )
+
         self.head = nn.Linear(config.dim, config.num_classes)
-        self.logit_clamp: nn.Module = LogitsClamp() if config.use_logit_clamp else nn.Identity()
-        self.alpha_modulator: AlphaModulator | None = (
-            AlphaModulator(logit_scale=1.0) if config.use_alpha_modulator else None
-        )
+
         self._nan_grad_hooks: list[torch.utils.hooks.RemovableHandle] = []
         if self.enable_nan_grad_hooks:
             self._register_nan_grad_hooks()
 
     def _register_nan_grad_hooks(self) -> None:
-        """可选：全部可训练参数的梯度无分支钳制为 nan=0, posinf=1, neginf=-1。"""
         for hook in self._nan_grad_hooks:
             hook.remove()
         self._nan_grad_hooks = []
@@ -228,360 +234,194 @@ class FractalCurveViT(nn.Module):
                 )
                 self._nan_grad_hooks.append(handle)
 
+    def no_weight_decay_params(self) -> list[nn.Parameter]:
+        """暴露给 ``build_param_groups`` 的根级裸高维 ``no_decay`` 参数。"""
+        if self.cls_token is not None:
+            return [self.cls_token]
+        return []
+
+    def _static_cand_geom(self) -> FractalGeometry:
+        return FractalGeometry(
+            cx_cy=self.geom_cx_cy,
+            cos_phi=self.geom_cos_phi,
+            sin_phi=self.geom_sin_phi,
+            q_loc=self.geom_q_loc,
+            depths=self.geom_depths,
+            root_id=self.geom_root_id,
+        )
+
+    def apply_step_schedule(self, schedule: TrainStepSchedule) -> None:
+        """单一调度汇点：就地更新退火 buffer（``newton_tau``, ``noise_scale``, ``measure_beta``）。"""
+        if self.candidate_splitter is not None:
+            self.candidate_splitter.set_schedule(
+                newton_tau=schedule.newton_tau,
+                noise_scale=schedule.noise_scale,
+            )
+        if self.pool == "measure":
+            with torch.no_grad():
+                self.measure_beta.copy_(
+                    torch.as_tensor(
+                        schedule.measure_beta,
+                        device=self.measure_beta.device,
+                        dtype=torch.float32,
+                    )
+                )
+
     def forward(
         self,
-        x: torch.Tensor,
-        levels_info: object | None = None,
-        attention_mask: torch.Tensor | None = None,
-        split_probs: torch.Tensor | None = None,
-        value_ste_gate: torch.Tensor | None = None,
-        h_max: float | torch.Tensor | None = None,
+        images: Tensor,
         *,
-        hard: bool | None = None,
-    ) -> TrainingStats:
-        """按静态张量秩分发：4D 图像走 ``forward_image_adaptive``，3D token 走 ``forward_tokens``。"""
-        if x.ndim == 4:
-            if levels_info is not None:
-                raise ValueError("4D image forward does not accept levels_info")
-            return self.forward_image_adaptive(x, hard=hard)
-        if x.ndim == 3:
-            if levels_info is None:
-                raise ValueError("3D token forward requires levels_info")
-            return self.forward_tokens(
-                x,
-                levels_info,
-                attention_mask=attention_mask,
-                split_probs=split_probs,
-                value_ste_gate=value_ste_gate,
-                h_max=h_max,
-            )
-        raise ValueError(f"Expected 3D tokens or 4D images, got {x.ndim}D tensor")
+        m_eff: Tensor | None = None,
+        return_diagnostics: bool = False,
+    ) -> Tensor | tuple[Tensor, TrainingStats]:
+        """统一端到端前向入口。
 
-    def forward_tokens(
-        self,
-        tokens: torch.Tensor,
-        levels_info: object,
-        attention_mask: torch.Tensor | None = None,
-        split_probs: torch.Tensor | None = None,
-        value_ste_gate: torch.Tensor | None = None,
-        h_max: float | torch.Tensor | None = None,
-    ) -> TrainingStats:
-        """纯 3D token 序列前向：``tokens: [B, 1+K, D]``。"""
-        hidden = tokens
-        depths = levels_info.depths
-        lca_bias = (
-            lca_attention_bias(levels_info.paths, depths=depths)
-            if self.use_lca_bias
-            else None
-        )
-        if self.pattern_encoder is not None and hidden.shape[1] > 1:
-            patch_hidden = hidden[:, 1:]
-            patch_paths = levels_info.paths[:, 1:]
-            patch_depths = depths[:, 1:]
-            patch_valid = patch_depths >= 0
-            h_idx = hilbert_index(patch_paths, patch_depths)
-            order = compact_valid_order(h_idx, patch_valid)
-            valid_f = patch_valid.to(dtype=patch_hidden.dtype).unsqueeze(-1)
-            patch_out = patch_hidden + self.pattern_encoder(patch_hidden * valid_f, order) * valid_f
-            hidden = torch.cat((hidden[:, :1], patch_out), dim=1)
+        ``return_diagnostics=False`` 时返回 ``logits [B, C]``（FP32）；
+        ``return_diagnostics=True`` 时返回 ``(logits, TrainingStats)``。
+        """
+        if images.ndim != 4:
+            raise ValueError(f"Expected 4D images [B, C, H, W], got {images.ndim}D tensor")
 
-        for block in self.blocks:
-            hidden = block(
-                hidden,
-                levels_info,
-                attention_mask,
-                lca_bias,
-                value_ste_gate=value_ste_gate,
-            )
-
-        hidden = self.norm(hidden)
-        features = pool_tokens(hidden, depths, self.pool, split_probs)
-
-        if depths.shape[1] > 1:
-            patch_depths = depths[:, 1:]
-        else:
-            patch_depths = depths.new_empty(depths.shape[0], 0)
-        patch_valid = patch_depths >= 0
-        raw_logits = self.head(features).to(dtype=torch.float32)
-        logits = self.logit_clamp(raw_logits)
-        if self.alpha_modulator is not None:
-            valid_f = patch_valid.to(dtype=torch.float32)
-            safe_depth_f = patch_depths.clamp(0, self.level_capacity).to(dtype=torch.float32)
-            H = (safe_depth_f * valid_f).sum(dim=-1) / valid_f.sum(dim=-1).clamp(min=1.0)
-            resolved_h_max = float(self.level_capacity) if h_max is None else h_max
-            modulation = self.alpha_modulator(H, H_max=resolved_h_max).to(dtype=torch.float32)
-            logits = logits * modulation.unsqueeze(-1)
-
-        num_tokens = patch_valid.sum(dim=-1)
-        if patch_depths.shape[1] > 0:
-            safe_depth = torch.where(patch_valid, patch_depths, torch.zeros_like(patch_depths))
-            depth_used = safe_depth.max(dim=-1).values
-        else:
-            depth_used = torch.zeros(depths.shape[0], dtype=depths.dtype, device=depths.device)
-        return TrainingStats(
-            logits=logits,
-            num_tokens=num_tokens,
-            depth_used=depth_used,
-            depth_distribution={},
-            features=features,
-            transformer_tokens=hidden[:, 1:],
-        )
-
-    def _inject_cls(self, tokens: torch.Tensor) -> torch.Tensor:
-        """把可学习 ``cls_token`` 写入预留的槽位 0，避免 ``torch.cat``。"""
-        out = tokens.clone()
-        out[:, 0:1] = self.cls_token.expand(out.shape[0], -1, -1).to(dtype=out.dtype)
-        return out
-
-    def _check_min_image_size(self, images: torch.Tensor) -> tuple[int, int]:
+        bsz = images.shape[0]
         height, width = int(images.shape[-2]), int(images.shape[-1])
-        min_side = min(height, width)
-        if min_side < HMFT_MIN_IMAGE_SIZE:
-            raise ValueError(
-                f"Input image min side ({min_side}) < HMFT_MIN_IMAGE_SIZE ({HMFT_MIN_IMAGE_SIZE})"
-            )
-        return height, width
-
-    def forward_image(self, images: torch.Tensor, split_results: list[object]) -> TrainingStats:
-        """遗留 Python ``split_results`` 入口。"""
-        height, width = self._check_min_image_size(images)
         runtime = derive_runtime_depth(
             height, width, self.config.base_patch_size, self.static_spec, images.device
         )
-        embedded = self.patch_embed(
-            images, split_results, ref_max_level=runtime.active_max_t
-        )
-        levels = LevelsInfo(embedded.levels_info, self.level_capacity)
-        mask = attention_mask_from_depths(levels.depths)
-        tokens = self._inject_cls(embedded.tokens)
-        stats = self.forward_tokens(tokens, levels, mask, h_max=runtime.active_max_t)
-        stats.shared_features = embedded.shared_features
-        return stats
-
-    def forward_scored(
-        self,
-        images: torch.Tensor,
-        boxes: torch.Tensor,
-        depths: torch.Tensor,
-        scores: torch.Tensor,
-        hard: bool | None = None,
-        hilbert_order: torch.Tensor | None = None,
-    ) -> TrainingStats:
-        """GPU 原生候选选择 + 双路 STE（乘法 + Value 流层缩放门），零 host 同步。"""
-        height, width = self._check_min_image_size(images)
-        runtime = derive_runtime_depth(
-            height, width, self.config.base_patch_size, self.static_spec, images.device
-        )
-        if not isinstance(self.candidate_splitter, HilbertOptimalSplitter):
-            raise RuntimeError("forward_scored requires splitter_type='h1ss'")
-        if boxes.ndim == 2:
-            boxes = boxes.unsqueeze(0).expand(images.shape[0], -1, -1)
-        if depths.ndim == 1:
-            depths = depths.unsqueeze(0).expand(images.shape[0], -1)
-        if scores.ndim == 1:
-            scores = scores.unsqueeze(0).expand(images.shape[0], -1)
-        if hilbert_order is None:
-            hilbert_order = hilbert_order_from_boxes(
-                boxes,
-                image_size=(height, width),
-                max_level=self.level_capacity,
-            )
-        elif hilbert_order.ndim == 1:
-            hilbert_order = hilbert_order.unsqueeze(0).expand(images.shape[0], -1)
-
-        mask_ste, selected, soft_probs = self.candidate_splitter.select_topk_ste_with_probs(
-            scores,
-            hard=hard,
-            hilbert_order=hilbert_order,
-        )
-        sel_boxes = boxes.gather(1, selected.unsqueeze(-1).expand(-1, -1, 4))
-        sel_depths = depths.gather(1, selected)
-        sel_ste = mask_ste.gather(1, selected)
-        sel_soft = soft_probs.gather(1, selected)
-
-        embedded = self.patch_embed.forward_tensors(
-            images, sel_boxes, sel_depths, ref_max_level=runtime.active_max_t
-        )
-        tokens = self._inject_cls(embedded.tokens)
-        tokens = torch.cat(
-            [tokens[:, 0:1], tokens[:, 1:] * sel_ste.unsqueeze(-1).to(dtype=tokens.dtype)],
-            dim=1,
-        )
-        levels = LevelsInfo(embedded.levels_info, self.level_capacity)
-        mask = attention_mask_from_depths(levels.depths)
-        split_probs = sel_soft if self.pool == "weighted" else None
-        value_ste_gate = (
-            1.0 + (sel_ste - 1.0) / float(max(self.depth, 1))
-            if (self.use_value_ste_gate and self.depth > 0)
-            else None
-        )
-        stats = self.forward_tokens(
-            tokens,
-            levels,
-            mask,
-            split_probs=split_probs,
-            value_ste_gate=value_ste_gate,
-            h_max=runtime.active_max_t,
-        )
-        stats.shared_features = embedded.shared_features
-        stats.selected_depths = sel_depths
-        return stats
-
-    def forward_image_adaptive(
-        self,
-        images: torch.Tensor,
-        hard: bool | None = None,
-    ) -> TrainingStats:
-        """端到端图像主入口：动态派生 ``L_img`` + 静态满容量候选池 + 纯张量掩码。"""
-        batch = images.shape[0]
-        height, width = int(images.shape[-2]), int(images.shape[-1])
-        if self.splitter_type == "uniform" and self.static_spec.uniform_grid_level is not None:
-            l_img_val = min(
-                self.level_capacity,
-                compute_max_level(
-                    (height, width),
-                    self.config.base_patch_size,
-                    max_level_limit=self.level_capacity,
-                ),
-            )
-            if self.static_spec.uniform_grid_level > l_img_val:
-                raise ValueError(
-                    f"uniform_grid_level={self.static_spec.uniform_grid_level} exceeds image max "
-                    f"level {l_img_val} for input {(height, width)}; set "
-                    f"override_uniform_grid_level <= {l_img_val}"
-                )
-        runtime = derive_runtime_depth(
-            height, width, self.config.base_patch_size, self.static_spec, images.device
-        )
-
-        images_cl = self.patch_embed._ensure_channels_last(images)
-        shared_features = self.patch_embed.shared_conv(images_cl)
-
-        auxiliary_outputs: dict | None = None
-        sel_ste: torch.Tensor | None = None
-        sel_soft: torch.Tensor | None = None
+        cand_geom = self._static_cand_geom()
 
         if self.splitter_type == "uniform":
             assert self.uniform_grid is not None
-            sel_boxes = self.uniform_grid.norm_boxes.unsqueeze(0).expand(batch, -1, -1)
-            sel_depths = self.uniform_grid.depths.unsqueeze(0).expand(batch, -1)
-            sel_paths = self.uniform_grid.paths.unsqueeze(0).expand(batch, -1, -1)
+            grid = self.uniform_grid.grid
+            x_all, _, _ = self.patch_embed(images, grid, runtime.active_max_t)
+            # 按 Hilbert 升序重排均匀网格
+            sel_idx = grid.hilbert_order.unsqueeze(0).expand(bsz, -1)
+            x_tokens = x_all.gather(1, sel_idx.unsqueeze(-1).expand(-1, -1, self.dim))
+            leaf_depths = grid.depths.unsqueeze(0).expand(bsz, -1).gather(1, sel_idx)
+            leaf_geom = cand_geom.gather(sel_idx).with_depths(leaf_depths)
+            is_split_out: Tensor | None = None
+            p_split_out: Tensor | None = None
+            sigma_bet_out: Tensor | None = None
         else:
             assert self.candidate_grid is not None
-            cand_feats = extract_candidate_features(
-                shared_features, self.cand_min_level, self.cand_max_capacity
-            )
-            cand_depths = self.candidate_grid.depths
-            active_cand_mask = cand_depths <= runtime.active_max_t
-            active_edge_mask = (
-                cand_depths[self.candidate_grid.child_idx] <= runtime.active_max_t
-                if self.candidate_grid.child_idx.numel() > 0
-                else torch.empty(0, dtype=torch.bool, device=images.device)
+            assert self.region_scorer is not None
+            assert self.candidate_splitter is not None
+            grid = self.candidate_grid
+
+            # Stage 1: Stem + 精确黎曼金字塔 + 32 态 FractalFrameFiLM
+            x_all, polar_stats, sigma_between = self.patch_embed(
+                images, grid, runtime.active_max_t
             )
 
-            cand_boxes = self.candidate_grid.norm_boxes.unsqueeze(0).expand(batch, -1, -1)
-            cand_depths_b = cand_depths.unsqueeze(0).expand(batch, -1)
-            cand_paths_b = self.candidate_grid.paths.unsqueeze(0).expand(batch, -1, -1)
-            hilbert_order_b = self.candidate_grid.hilbert_order.unsqueeze(0).expand(batch, -1)
-
-            if self.splitter_type == "h1ss":
-                assert self.region_scorer is not None
-                assert isinstance(self.candidate_splitter, HilbertOptimalSplitter)
-                raw_scores = self.region_scorer(cand_feats, cand_depths)
-                mask_ste, selected, soft_probs = self.candidate_splitter.select_topk_ste_with_probs(
-                    raw_scores,
-                    hard=hard,
-                    hilbert_order=hilbert_order_b,
-                    valid_mask=active_cand_mask,
-                )
-                candidate_scores_out = raw_scores
-            else:  # entmax
-                assert isinstance(self.candidate_splitter, HilbertOrderedEntmaxSplitter)
-                mask_ste, selected, soft_probs, raw_scores = (
-                    self.candidate_splitter.select_topk_ste_with_probs(
-                        cand_feats,
-                        hilbert_order_b,
-                        cand_depths_b,
-                        self.static_k,
-                        valid_mask=active_cand_mask,
-                    )
-                )
-                candidate_scores_out = raw_scores
-
-            sel_valid = active_cand_mask.unsqueeze(0).expand(batch, -1).gather(1, selected)
-            sel_boxes = cand_boxes.gather(1, selected.unsqueeze(-1).expand(-1, -1, 4))
-            raw_sel_depths = cand_depths_b.gather(1, selected)
-            # 无效补齐槽位统一标记为 -1 padding sentinel，sel_ste/sel_soft 同步清零
-            sel_depths = torch.where(sel_valid, raw_sel_depths, torch.full_like(raw_sel_depths, -1))
-            sel_paths = cand_paths_b.gather(
-                1, selected.unsqueeze(-1).expand(-1, -1, self.level_capacity)
+            # Stage 2: 构造性四叉树划分（运行态小图掩码）
+            active_int_mask = grid.internal_depths < runtime.active_max_t
+            raw_scores = self.region_scorer(x_all, grid.depths, polar_stats)
+            decision: SplitDecision = self.candidate_splitter(
+                raw_scores,
+                grid,
+                active_internal_mask=active_int_mask,
+                m_eff=m_eff,
             )
-            sel_paths = torch.where(
-                sel_valid.unsqueeze(-1), sel_paths, torch.zeros_like(sel_paths)
+
+            sel_idx = decision.selected_idx
+            leaf_depths = decision.leaf_depths
+            leaf_geom = cand_geom.gather(sel_idx).with_depths(leaf_depths)
+            x_leaves = x_all.gather(1, sel_idx.unsqueeze(-1).expand(-1, -1, self.dim))
+
+            # Stage 2/4 解耦门控：仅训练期且非边界静态短路时执行 STE-2c 探测与桥接
+            static_interior = 0 < self.m_budget < grid.num_internal
+            if self.training and static_interior and len(self.blocks) > 0:
+                block0 = self.blocks[0]
+                child_geom = cand_geom.slice_children(grid.child_idx)
+                x_ch = x_all[:, grid.child_idx].detach()
+                if self.pool == "cls":
+                    assert self.cls_token is not None
+                    probe_tok = (
+                        self.cls_token.detach() * EMBEDDING_INIT_STD
+                    ).expand(bsz, -1, -1).to(dtype=x_all.dtype)
+                    probe_prior: Tensor | None = None
+                else:
+                    probe_tok = x_leaves.detach()
+                    valid_f = (leaf_depths >= 1).to(dtype=torch.float32)
+                    beta = self.measure_beta.to(device=images.device, dtype=torch.float32)
+                    prior_logits = -beta * leaf_depths.clamp(min=0).to(torch.float32) * math.log(4.0)
+                    prior_logits = prior_logits.masked_fill(leaf_depths < 1, -1e9)
+                    probe_prior = F.softmax(prior_logits, dim=-1) * valid_f
+                    probe_prior = probe_prior / probe_prior.sum(dim=-1, keepdim=True).clamp(min=EPS)
+
+                w_ch = block0.probe_child_weights(x_ch, child_geom, probe_tok, probe_prior)
+                x_tokens = attach_ste2c_counterfactual(x_all, decision, w_ch, grid)
+            else:
+                x_tokens = x_leaves
+
+            is_split_out = decision.is_split
+            p_split_out = decision.p_split
+            sigma_bet_out = sigma_between
+
+        # 组装 Transformer 输入序列与几何
+        if self.pool == "cls":
+            assert self.cls_token is not None
+            cls_in = (self.cls_token * EMBEDDING_INIT_STD).expand(bsz, -1, -1).to(
+                dtype=x_tokens.dtype
             )
-            raw_sel_ste = mask_ste.gather(1, selected)
-            raw_sel_soft = soft_probs.gather(1, selected)
-            sel_ste = torch.where(sel_valid, raw_sel_ste, torch.zeros_like(raw_sel_ste))
-            sel_soft = torch.where(sel_valid, raw_sel_soft, torch.zeros_like(raw_sel_soft))
+            tokens = torch.cat((cls_in, x_tokens), dim=1)
+            seq_geom = leaf_geom.prepend_cls()
+        else:
+            tokens = x_tokens
+            seq_geom = leaf_geom
 
-            auxiliary_outputs = {
-                "candidate_scores": candidate_scores_out,
-                "soft_probs": soft_probs,
-                "mask_ste": mask_ste,
-                "parent_idx": self.candidate_grid.parent_idx,
-                "child_idx": self.candidate_grid.child_idx,
-                "candidate_depths": cand_depths,
-                "active_min_level": self.cand_min_level,
-                "active_max_level": runtime.active_max_t,
-                "cand_max_capacity": self.cand_max_capacity,
-                "active_cand_mask": active_cand_mask,
-                "active_edge_mask": active_edge_mask,
-            }
+        attn_mask = attention_mask_from_depths(seq_geom.depths)
+        tree_dist = tree_geodesic_distance(seq_geom) if self.use_tree_bias else None
 
-        embedded = self.patch_embed.forward_tensors(
-            images,
-            sel_boxes,
-            sel_depths,
-            normalized_boxes=True,
-            precomputed_paths=sel_paths,
-            ref_max_level=runtime.active_max_t,
-            shared_features=shared_features,
+        # Stage 5: 主干
+        hidden = tokens
+        for block in self.blocks:
+            hidden = block(hidden, seq_geom, attn_mask, tree_dist)
+
+        # Stage 6: 池化与 FP32 分类头
+        pool_weights_out: Tensor | None = None
+        if self.pool == "cls":
+            hidden = self.final_norm(hidden)
+            features = hidden[:, 0]
+            patch_hidden = hidden[:, 1:]
+        else:
+            assert self.measure_pool is not None
+            features, pool_weights_out = self.measure_pool(
+                hidden, leaf_depths, self.measure_beta
+            )
+            patch_hidden = hidden
+
+        with torch.amp.autocast(device_type=images.device.type, enabled=False):
+            logits = self.head(features.to(dtype=torch.float32))
+
+        if not return_diagnostics:
+            return logits
+
+        valid_patch = leaf_depths >= 1
+        num_tokens = valid_patch.sum(dim=-1)
+        safe_depths = torch.where(valid_patch, leaf_depths, torch.zeros_like(leaf_depths))
+        depth_used = safe_depths.max(dim=-1).values
+        stats = TrainingStats(
+            logits=logits,
+            num_tokens=num_tokens,
+            depth_used=depth_used,
+            features=features,
+            transformer_tokens=patch_hidden,
+            selected_depths=leaf_depths,
+            is_split=is_split_out,
+            sigma_between=sigma_bet_out,
+            p_split=p_split_out,
+            pool_weights=pool_weights_out,
         )
-        tokens = self._inject_cls(embedded.tokens)
-        value_ste_gate: torch.Tensor | None = None
-        if sel_ste is not None:
-            tokens = torch.cat(
-                [tokens[:, 0:1], tokens[:, 1:] * sel_ste.unsqueeze(-1).to(dtype=tokens.dtype)],
-                dim=1,
-            )
-            if self.use_value_ste_gate and self.depth > 0:
-                value_ste_gate = 1.0 + (sel_ste - 1.0) / float(max(self.depth, 1))
-
-        levels = LevelsInfo(embedded.levels_info, self.level_capacity)
-        mask = attention_mask_from_depths(levels.depths)
-        split_probs = sel_soft if (self.pool == "weighted" and sel_soft is not None) else None
-        stats = self.forward_tokens(
-            tokens,
-            levels,
-            mask,
-            split_probs=split_probs,
-            value_ste_gate=value_ste_gate,
-            h_max=runtime.active_max_t,
-        )
-        stats.shared_features = shared_features
-        stats.auxiliary_outputs = auxiliary_outputs
-        stats.selected_depths = sel_depths
-        return stats
+        return logits, stats
 
 
 __all__ = [
     "FractalCurveViT",
     "FractalViTConfig",
-    "LogitsClamp",
     "PoolMode",
+    "RadonNikodymMeasurePool",
     "SplitterType",
     "TrainingStats",
     "fractal_vit_config",
-    "pool_tokens",
     "vit_baseline_config",
 ]
