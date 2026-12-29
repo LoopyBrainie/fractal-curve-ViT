@@ -210,14 +210,14 @@ def build_riemann_projection_1d(
     """
     if out_size < 1 or in_size < 1:
         raise ValueError(f"out_size and in_size must be positive, got {out_size}, {in_size}")
-    calc_dtype = torch.float64 if dtype == torch.float64 else torch.float32
-    i = torch.arange(out_size, device=device, dtype=calc_dtype).unsqueeze(1)
-    j = torch.arange(in_size, device=device, dtype=calc_dtype).unsqueeze(0)
+    i = torch.arange(out_size, device=device, dtype=torch.float64).unsqueeze(1)
+    j = torch.arange(in_size, device=device, dtype=torch.float64).unsqueeze(0)
     out_f = float(out_size)
     in_f = float(in_size)
     left = torch.maximum(i / out_f, j / in_f)
     right = torch.minimum((i + 1.0) / out_f, (j + 1.0) / in_f)
-    overlap = (right - left).clamp(min=0.0) * out_f
+    overlap = (right - left).clamp(min=0.0)
+    overlap = overlap / overlap.sum(dim=1, keepdim=True)
     return overlap.to(dtype=dtype)
 
 

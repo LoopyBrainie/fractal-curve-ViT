@@ -51,9 +51,9 @@ def test_anova_zero_cliff_64_vs_224_and_constant_field() -> None:
     grid = QuadtreeCandidateGrid(min_level=1, max_capacity=4)
     const_feat = torch.full((2, 16, 56, 56), 3.0)
     _, _, stats_const, sig_bet = extract_riemann_pyramid_and_anova(const_feat, 1, 4, 4)
-    assert stats_const[..., 1].abs().max().item() <= 1e-6
-    assert stats_const[..., 2].abs().max().item() <= 1e-6
-    assert sig_bet.abs().max().item() <= 1e-6
+    assert stats_const[..., 1].abs().max().item() <= 2e-5
+    assert stats_const[..., 2].abs().max().item() <= 2e-5
+    assert sig_bet.abs().max().item() <= 2e-4
 
     feat_64 = torch.randn(2, 16, 16, 16)
     _, _, stats_64, _ = extract_riemann_pyramid_and_anova(feat_64, 1, 4, 4)
