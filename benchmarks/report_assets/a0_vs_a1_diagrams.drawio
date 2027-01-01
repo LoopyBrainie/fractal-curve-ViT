@@ -1,0 +1,152 @@
+<mxfile host="localhost" pages="2">
+  <diagram id="tohwy2bi-i9af" name="Attribution_Ablation_Route">
+    <mxGraphModel dx="2160" dy="718" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="827" pageHeight="1169" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" parent="1" style="text;fontSize=13;align=center;verticalAlign=middle;fillColor=none;strokeColor=none;fontColor=#0f172a;whiteSpace=wrap;html=1;" value="&lt;b&gt;Variable Attribution &amp;amp; 100-Epoch Funnel Decomposition Route&lt;/b&gt; (Tiny-ImageNet 64x64, Iso-Token K=64)" vertex="1">
+          <mxGeometry height="28" width="760" x="20" y="10" as="geometry" />
+        </mxCell>
+        <mxCell id="b1" parent="1" style="rounded=1;fillColor=#f8fafc;strokeColor=#cbd5e1;dashed=1;fontSize=10;fontStyle=1;fontColor=#475569;align=left;verticalAlign=top;spacingLeft=10;spacingTop=4;whiteSpace=wrap;html=1;" value="Row 1 — 300-Epoch Core Anchors (Sequential)" vertex="1">
+          <mxGeometry height="128" width="760" x="20" y="44" as="geometry" />
+        </mxCell>
+        <mxCell id="a0" parent="1" style="rounded=1;fontSize=10;align=center;verticalAlign=middle;strokeWidth=1.5;spacing=4;fillColor=#fff7ed;strokeColor=#d55e00;fontColor=#7c2d12;whiteSpace=wrap;html=1;" value="&lt;b&gt;a0_uniform64&lt;/b&gt;&lt;br&gt;Uniform 8x8 Grid&lt;br&gt;FiLM: off | Pool: cls&lt;br&gt;RoPE scale: 8.0 (L=3) | rho=1.0&lt;br&gt;&lt;i&gt;Params: 5.37M (Baseline)&lt;/i&gt;" vertex="1">
+          <mxGeometry height="86" width="186" x="36" y="70" as="geometry" />
+        </mxCell>
+        <mxCell id="a1" parent="1" style="rounded=1;fontSize=10;align=center;verticalAlign=middle;strokeWidth=1.5;spacing=4;fillColor=#eff6ff;strokeColor=#0072b2;fontColor=#0c4a6e;whiteSpace=wrap;html=1;" value="&lt;b&gt;a1_fractal64&lt;/b&gt;&lt;br&gt;H1SS Quadtree (K=64)&lt;br&gt;FiLM: 32-state | Pool: cls&lt;br&gt;RoPE scale: 16.0 (L=4) | rho=1.0&lt;br&gt;&lt;i&gt;Params: 5.39M (+0.29%)&lt;/i&gt;" vertex="1">
+          <mxGeometry height="86" width="186" x="298" y="70" as="geometry" />
+        </mxCell>
+        <mxCell id="a1m" parent="1" style="rounded=1;fontSize=10;align=center;verticalAlign=middle;strokeWidth=1.5;spacing=4;fillColor=#ecfdf5;strokeColor=#009e73;fontColor=#064e3b;whiteSpace=wrap;html=1;" value="&lt;b&gt;a1_fractal64_measure&lt;/b&gt;&lt;br&gt;H1SS Quadtree (K=64)&lt;br&gt;FiLM: 32-state | MeasurePool&lt;br&gt;RoPE scale: 16.0 (L=4) | rho=0.5&lt;br&gt;&lt;i&gt;Full Default Architecture&lt;/i&gt;" vertex="1">
+          <mxGeometry height="86" width="202" x="560" y="70" as="geometry" />
+        </mxCell>
+        <mxCell id="e_a0_a1" edge="1" parent="1" source="a0" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#475569;strokeWidth=1.2;fontSize=9;fontColor=#334155;exitX=1;exitY=0.5;entryX=0;entryY=0.5;html=1;" target="a1" value="+H1SS +FiLM&lt;br&gt;+2x Scale&lt;br&gt;(JOINT)">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_a1_a1m" edge="1" parent="1" source="a1" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#475569;strokeWidth=1.2;fontSize=9;fontColor=#334155;exitX=1;exitY=0.5;entryX=0;entryY=0.5;html=1;" target="a1m" value="+MeasurePool&lt;br&gt;+Dual RoPE">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="a1_100" parent="1" style="rounded=1;fontSize=10;align=center;verticalAlign=middle;strokeWidth=1.5;spacing=4;fillColor=#dbeafe;strokeColor=#0072b2;fontColor=#1e3a8a;whiteSpace=wrap;html=1;" value="&lt;b&gt;a1_fractal64_100ep (Same-Schedule Control)&lt;/b&gt;&lt;br&gt;Aligned Cosine LR / newton_tau / noise / measure_beta&lt;br&gt;&lt;i&gt;Reference baseline for all 100-ep Delta Top-1&lt;/i&gt;" vertex="1">
+          <mxGeometry height="74" width="298" x="242" y="216" as="geometry" />
+        </mxCell>
+        <mxCell id="e_a1_100" edge="1" parent="1" source="a1" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#475569;strokeWidth=1.2;fontSize=9;fontColor=#334155;dashed=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;html=1;" target="a1_100" value="re-run 100 ep">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="b3" parent="1" style="rounded=1;fillColor=#f8fafc;strokeColor=#cbd5e1;dashed=1;fontSize=10;fontStyle=1;fontColor=#475569;align=left;verticalAlign=top;spacingLeft=10;spacingTop=4;whiteSpace=wrap;html=1;" value="Row 3 — 100-Epoch Funnel Isolation Branches (Fast Pruning)" vertex="1">
+          <mxGeometry height="142" width="760" x="20" y="334" as="geometry" />
+        </mxCell>
+        <mxCell id="s16" parent="1" style="rounded=1;fontSize=10;align=center;verticalAlign=middle;strokeWidth=1.5;spacing=4;fillColor=#ecfdf5;strokeColor=#059669;fontColor=#065f46;whiteSpace=wrap;html=1;" value="&lt;b&gt;a0_scale16 (planned)&lt;/b&gt;&lt;br&gt;Uniform 8x8 | FiLM: off&lt;br&gt;RoPE scale: 16.0 (L=4)&lt;br&gt;&lt;i&gt;Isolates 2x RoPE Scale&lt;/i&gt;" vertex="1">
+          <mxGeometry height="96" width="166" x="36" y="362" as="geometry" />
+        </mxCell>
+        <mxCell id="film" parent="1" style="rounded=1;fontSize=10;align=center;verticalAlign=middle;strokeWidth=1.5;spacing=4;fillColor=#f9fafb;strokeColor=#64748b;fontColor=#1e293b;whiteSpace=wrap;html=1;" value="&lt;b&gt;a3_film_off / depth&lt;/b&gt;&lt;br&gt;H1SS K=64 | RoPE 16.0&lt;br&gt;FiLM: off vs depth_only&lt;br&gt;&lt;i&gt;Isolates FiLM &amp;amp; D4 Frame&lt;/i&gt;" vertex="1">
+          <mxGeometry height="96" width="166" x="222" y="362" as="geometry" />
+        </mxCell>
+        <mxCell id="rho" parent="1" style="rounded=1;fontSize=10;align=center;verticalAlign=middle;strokeWidth=1.5;spacing=4;fillColor=#f9fafb;strokeColor=#64748b;fontColor=#1e293b;whiteSpace=wrap;html=1;" value="&lt;b&gt;a2_rho_{0..0.75}&lt;/b&gt;&lt;br&gt;H1SS K=64 | FiLM: on&lt;br&gt;Dual RoPE ratio sweep&lt;br&gt;&lt;i&gt;Isolates Topo RoPE rho&lt;/i&gt;" vertex="1">
+          <mxGeometry height="96" width="166" x="408" y="362" as="geometry" />
+        </mxCell>
+        <mxCell id="opt" parent="1" style="rounded=1;fontSize=10;align=center;verticalAlign=middle;strokeWidth=1.5;spacing=4;fillColor=#f9fafb;strokeColor=#64748b;fontColor=#1e293b;whiteSpace=wrap;html=1;" value="&lt;b&gt;a3_{div_rms, pyr_conv,&lt;br&gt;tree_bias, meas_bias}&lt;/b&gt;&lt;br&gt;Single-switch ablations&lt;br&gt;&lt;i&gt;Optional Switch Pruning&lt;/i&gt;" vertex="1">
+          <mxGeometry height="96" width="168" x="594" y="362" as="geometry" />
+        </mxCell>
+        <mxCell id="e_s16" edge="1" parent="1" source="a0" style="strokeWidth=1.2;fontSize=9;fontColor=#334155;strokeColor=#059669;html=1;labelBackgroundColor=default;edgeStyle=orthogonalEdgeStyle;exitX=0;exitY=0.81395;exitDx=0;exitDy=0;entryX=0;entryY=0.1875;entryDx=0;entryDy=0;" target="s16" value="scale 8-&amp;gt;16">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="10" y="140" />
+              <mxPoint x="10" y="380" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_film" edge="1" parent="1" source="a1_100" style="strokeColor=#475569;strokeWidth=1.2;fontSize=9;fontColor=#334155;html=1;labelBackgroundColor=default;edgeStyle=orthogonalEdgeStyle;exitX=0.42953;exitY=1;exitDx=0;exitDy=0;entryX=0.89157;entryY=0;entryDx=0;entryDy=0;" target="film" value="FiLM mode">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_rho" edge="1" parent="1" source="a1_100" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#475569;strokeWidth=1.2;fontSize=9;fontColor=#334155;entryX=0.5;entryY=0;html=1;exitX=0.83557;exitY=1;exitDx=0;exitDy=0;" target="rho" value="phys ratio rho">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_opt" edge="1" parent="1" source="a1_100" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#475569;strokeWidth=1.2;fontSize=9;fontColor=#334155;exitX=0.95;exitY=0.7;entryX=0.5;entryY=0;html=1;" target="opt" value="single switch">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="note" parent="1" style="rounded=1;fillColor=#fffbeb;strokeColor=#d97706;fontColor=#78350f;fontSize=9.5;align=left;verticalAlign=middle;spacingLeft=12;spacingRight=12;whiteSpace=wrap;html=1;" value="&lt;b&gt;Attribution Control Rule:&lt;/b&gt; Do NOT compare 100-ep funnel runs against Epoch 100 of the 300-ep curve (Cosine LR / tau / noise / beta are normalized by total_steps). All 100-ep ablations report Delta Top-1 strictly relative to &lt;b&gt;a1_fractal64_100ep&lt;/b&gt;." vertex="1">
+          <mxGeometry height="52" width="760" x="20" y="494" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="snvk8r13-6j57" name="Arch_Diff_a0_vs_a1">
+    <mxGraphModel dx="1333" dy="718" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="827" pageHeight="1169" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="t" parent="1" style="text;fontSize=13;align=center;verticalAlign=middle;fillColor=none;strokeColor=none;fontColor=#0f172a;whiteSpace=wrap;html=1;" value="&lt;b&gt;Architecture Diff: a0_uniform64 vs. a1_fractal64&lt;/b&gt; (Controlled Backbone, Exactly 3 Differences Highlighted)" vertex="1">
+          <mxGeometry height="28" width="760" x="20" y="10" as="geometry" />
+        </mxCell>
+        <mxCell id="hdr0" parent="1" style="rounded=1;fillColor=#ffedd5;strokeColor=#d55e00;fontColor=#9a3412;fontSize=10;fontStyle=1;whiteSpace=wrap;html=1;" value="&lt;b&gt;a0_uniform64 (Uniform 8x8 Baseline · 5.37M)&lt;/b&gt;" vertex="1">
+          <mxGeometry height="28" width="350" x="30" y="48" as="geometry" />
+        </mxCell>
+        <mxCell id="hdr1" parent="1" style="rounded=1;fillColor=#dbeafe;strokeColor=#0072b2;fontColor=#075985;fontSize=10;fontStyle=1;whiteSpace=wrap;html=1;" value="&lt;b&gt;a1_fractal64 (H1SS Joint Anchor · 5.39M, +0.29%)&lt;/b&gt;" vertex="1">
+          <mxGeometry height="28" width="350" x="420" y="48" as="geometry" />
+        </mxCell>
+        <mxCell id="in" parent="1" style="rounded=1;fillColor=#f1f5f9;strokeColor=#64748b;strokeWidth=1.4;fontColor=#1e293b;fontSize=10;align=center;verticalAlign=middle;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;Shared Input &amp;amp; Stem&lt;/b&gt;&lt;br&gt;RGB Image [B, 3, 64, 64] &amp;rarr; DWStem (no BN/GN, channels_last)" vertex="1">
+          <mxGeometry height="44" width="480" x="160" y="88" as="geometry" />
+        </mxCell>
+        <mxCell id="d1_b" parent="1" style="rounded=1;fillColor=#1e293b;strokeColor=#1e293b;fontColor=#ffffff;fontSize=9;fontStyle=1;align=center;verticalAlign=middle;whiteSpace=wrap;html=1;" value="DIFF 1: Tokenization" vertex="1">
+          <mxGeometry height="20" width="140" x="330" y="144" as="geometry" />
+        </mxCell>
+        <mxCell id="d1_0" parent="1" style="rounded=1;fillColor=#fff7ed;strokeColor=#d55e00;strokeWidth=1.6;fontColor=#7c2d12;fontSize=9.5;align=center;verticalAlign=middle;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;Uniform 8x8 Grid&lt;/b&gt;&lt;br&gt;Fixed 64 non-overlapping patches&lt;br&gt;No RegionScorer / No Newton-IFT" vertex="1">
+          <mxGeometry height="58" width="350" x="30" y="170" as="geometry" />
+        </mxCell>
+        <mxCell id="d1_1" parent="1" style="rounded=1;fillColor=#eff6ff;strokeColor=#0072b2;strokeWidth=1.6;fontColor=#0c4a6e;fontSize=9.5;align=center;verticalAlign=middle;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;Exact Riemann Pyramid + H1SS (K=64)&lt;/b&gt;&lt;br&gt;ANOVA RegionScorer (&amp;lt;6.5K) + 6-step Newton-IFT&lt;br&gt;STE-2c Block[0] counterfactual tangent (train only)" vertex="1">
+          <mxGeometry height="58" width="350" x="420" y="170" as="geometry" />
+        </mxCell>
+        <mxCell id="d2_b" parent="1" style="rounded=1;fillColor=#1e293b;strokeColor=#1e293b;fontColor=#ffffff;fontSize=9;fontStyle=1;align=center;verticalAlign=middle;whiteSpace=wrap;html=1;" value="DIFF 2: Modulation" vertex="1">
+          <mxGeometry height="20" width="140" x="330" y="242" as="geometry" />
+        </mxCell>
+        <mxCell id="d2_0" parent="1" style="rounded=1;fillColor=#fff7ed;strokeColor=#d55e00;strokeWidth=1.6;fontColor=#7c2d12;fontSize=9.5;align=center;verticalAlign=middle;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;Frame FiLM: off&lt;/b&gt;&lt;br&gt;RMSNorm output enters Block[0] directly" vertex="1">
+          <mxGeometry height="50" width="350" x="30" y="268" as="geometry" />
+        </mxCell>
+        <mxCell id="d2_1" parent="1" style="rounded=1;fillColor=#eff6ff;strokeColor=#0072b2;strokeWidth=1.6;fontColor=#0c4a6e;fontSize=9.5;align=center;verticalAlign=middle;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;Post-RMSNorm 32-State FractalFrameFiLM&lt;/b&gt;&lt;br&gt;Identity-init nn.Embedding(32, D) (depth x D4 state)" vertex="1">
+          <mxGeometry height="50" width="350" x="420" y="268" as="geometry" />
+        </mxCell>
+        <mxCell id="d3_b" parent="1" style="rounded=1;fillColor=#1e293b;strokeColor=#1e293b;fontColor=#ffffff;fontSize=9;fontStyle=1;align=center;verticalAlign=middle;whiteSpace=wrap;html=1;" value="DIFF 3: RoPE Scale" vertex="1">
+          <mxGeometry height="20" width="140" x="330" y="332" as="geometry" />
+        </mxCell>
+        <mxCell id="d3_0" parent="1" style="rounded=1;fillColor=#fff7ed;strokeColor=#d55e00;strokeWidth=1.6;fontColor=#7c2d12;fontSize=9.5;align=center;verticalAlign=middle;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;Cartesian2DRoPE (rho=1.00, phys only)&lt;/b&gt;&lt;br&gt;grid_scale = &lt;b&gt;8.0&lt;/b&gt; (2&lt;sup&gt;3&lt;/sup&gt;, uniform L=3)" vertex="1">
+          <mxGeometry height="50" width="350" x="30" y="358" as="geometry" />
+        </mxCell>
+        <mxCell id="d3_1" parent="1" style="rounded=1;fillColor=#eff6ff;strokeColor=#0072b2;strokeWidth=1.6;fontColor=#0c4a6e;fontSize=9.5;align=center;verticalAlign=middle;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;Cartesian2DRoPE (rho=1.00, phys only)&lt;/b&gt;&lt;br&gt;grid_scale = &lt;b&gt;16.0&lt;/b&gt; (2&lt;sup&gt;4&lt;/sup&gt;, cand_max_capacity L=4)" vertex="1">
+          <mxGeometry height="50" width="350" x="420" y="358" as="geometry" />
+        </mxCell>
+        <mxCell id="bb" parent="1" style="rounded=1;fillColor=#f1f5f9;strokeColor=#64748b;strokeWidth=1.4;fontColor=#1e293b;fontSize=10;align=center;verticalAlign=middle;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;Shared 12x Bias-Free Transformer Backbone (Exact Iso-Token K=64 + CLS)&lt;/b&gt;&lt;br&gt;RMSNorm | Split-Field Parameter-Free QK-RMSNorm | LayerScale(1/&amp;radic;24) | SwiGLU (bias=False)&lt;br&gt;Identical Optimizer, LR Schedule, Label Smoothing=0.1, DropPath=0.1, EMA=0.9998" vertex="1">
+          <mxGeometry height="64" width="640" x="80" y="424" as="geometry" />
+        </mxCell>
+        <mxCell id="hd" parent="1" style="rounded=1;fillColor=#f1f5f9;strokeColor=#64748b;strokeWidth=1.4;fontColor=#1e293b;fontSize=10;align=center;verticalAlign=middle;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;Shared Readout &amp;amp; FP32 Loss&lt;/b&gt;&lt;br&gt;final_norm (RMSNorm) &amp;rarr; CLS token &amp;rarr; FP32 Linear(D, 200) &amp;rarr; Pure Task Cross-Entropy" vertex="1">
+          <mxGeometry height="46" width="520" x="140" y="504" as="geometry" />
+        </mxCell>
+        <mxCell id="e1" edge="1" parent="1" source="in" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#475569;strokeWidth=1.2;fontSize=8.5;exitX=0.25;exitY=1;entryX=0.5;entryY=0;html=1;" target="d1_0">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e2" edge="1" parent="1" source="in" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#475569;strokeWidth=1.2;fontSize=8.5;exitX=0.75;exitY=1;entryX=0.5;entryY=0;html=1;" target="d1_1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e3" edge="1" parent="1" source="d1_0" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#475569;strokeWidth=1.2;fontSize=8.5;exitX=0.5;exitY=1;entryX=0.5;entryY=0;html=1;" target="d2_0">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e4" edge="1" parent="1" source="d1_1" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#475569;strokeWidth=1.2;fontSize=8.5;exitX=0.5;exitY=1;entryX=0.5;entryY=0;html=1;" target="d2_1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e5" edge="1" parent="1" source="d2_0" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#475569;strokeWidth=1.2;fontSize=8.5;exitX=0.5;exitY=1;entryX=0.5;entryY=0;html=1;" target="d3_0">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e6" edge="1" parent="1" source="d2_1" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#475569;strokeWidth=1.2;fontSize=8.5;exitX=0.5;exitY=1;entryX=0.5;entryY=0;html=1;" target="d3_1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e7" edge="1" parent="1" source="d3_0" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#475569;strokeWidth=1.2;fontSize=8.5;exitX=0.5;exitY=1;entryX=0.25;entryY=0;html=1;" target="bb">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e8" edge="1" parent="1" source="d3_1" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#475569;strokeWidth=1.2;fontSize=8.5;exitX=0.5;exitY=1;entryX=0.75;entryY=0;html=1;" target="bb">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e9" edge="1" parent="1" source="bb" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#475569;strokeWidth=1.2;fontSize=8.5;exitX=0.5;exitY=1;entryX=0.5;entryY=0;html=1;" target="hd">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

@@ -1,0 +1,108 @@
+{
+  "theme": "nature",
+  "data_file": "flint_data.json",
+  "palette": {
+    "a0_uniform64": "#D55E00",
+    "a1_fractal64": "#0072B2",
+    "level_2": "#009E73",
+    "level_3": "#E69F00",
+    "level_4": "#E11D48"
+  },
+  "recipes": [
+    {
+      "id": "01_loss_vs_epoch",
+      "data_key": "epoch_curves",
+      "chart_type": "line",
+      "title": "Train & Validation Loss vs. Epoch",
+      "x": "epoch_num",
+      "y": ["train_loss", "val_loss"],
+      "series": "model",
+      "notes": "Plot train_loss solid and val_loss dashed; verify a0 vermilion (#D55E00) vs a1 blue (#0072B2)."
+    },
+    {
+      "id": "02_acc_vs_epoch",
+      "data_key": "epoch_curves",
+      "chart_type": "line",
+      "title": "Validation Top-1 / Top-5 (%) vs. Epoch",
+      "x": "epoch_num",
+      "y": ["val_top1", "val_top5"],
+      "series": "model",
+      "notes": "Two aligned panels: Top-1 (left) and Top-5 (right) with peak markers."
+    },
+    {
+      "id": "03_acc_vs_time",
+      "data_key": "epoch_curves",
+      "chart_type": "line",
+      "title": "Validation Top-1 (%) vs. Cumulative Training Minutes",
+      "x": "cum_minutes",
+      "y": "val_top1",
+      "series": "model",
+      "notes": "Disclose cumulative time reconstructed from per-epoch img_per_sec."
+    },
+    {
+      "id": "04_generalization_phase",
+      "data_key": "phase_points",
+      "chart_type": "line",
+      "title": "Generalization Phase Diagram: Val Top-1 vs. Train Loss (Inverted X)",
+      "x": "train_loss",
+      "y": "val_top1",
+      "series": "model",
+      "x_inverted": true,
+      "milestone_field": "milestone",
+      "notes": "Invert X-axis (higher loss left -> deeper memorization right); mark E50/E100/E150/E300."
+    },
+    {
+      "id": "05_overfitting_gap_and_dumbbell",
+      "data_key": "dumbbell",
+      "chart_type": "dumbbell",
+      "title": "Peak vs. Final Top-1 Drawdown (aug='clean')",
+      "category": "model",
+      "low": "final_top1",
+      "high": "best_top1",
+      "delta_field": "drawdown_pp",
+      "pair_with": "epoch_curves.gen_gap"
+    },
+    {
+      "id": "06_time_epochs_to_accuracy",
+      "data_key": "milestones",
+      "chart_type": "grouped_bar",
+      "title": "Epochs & Wall-Clock Minutes to Target Top-1 Milestones",
+      "x": "milestone",
+      "y": ["epochs", "cum_minutes"],
+      "series": "model",
+      "zero_baseline": true
+    },
+    {
+      "id": "07_resource_pareto",
+      "data_key": "pareto",
+      "chart_type": "bubble",
+      "title": "Resource-Accuracy Pareto (Top-1 vs. IPS / Peak VRAM)",
+      "x": ["median_ips", "peak_vram_mb"],
+      "y": "best_top1",
+      "size": "params_m",
+      "series": "model",
+      "notes": "Area strictly proportional to parameter count; overlay external K=256 literature band."
+    },
+    {
+      "id": "09a_depth_distribution",
+      "data_key": "depth_series",
+      "chart_type": "stacked_area",
+      "title": "a1 Token Depth Distribution Over Training",
+      "x": "epoch_num",
+      "y": "share_pct",
+      "series": "level",
+      "y_domain": [0, 100]
+    },
+    {
+      "id": "09b_class_waterfall",
+      "data_key": "class_waterfall",
+      "chart_type": "bar",
+      "title": "200-Class Per-Class Delta Top-1 = Acc(a1) - Acc(a0)",
+      "x": "rank",
+      "y": "delta_pp",
+      "label": "class_name",
+      "zero_baseline": true,
+      "notes": "Requires eval_cache.json; color positive bars #0072B2 and negative bars #D55E00."
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+@startuml ablation_route
+title Variable Attribution & 100-Epoch Funnel Decomposition Route\n(Phase 1: Tiny-ImageNet 64x64, Iso-Param 5.37M vs 5.39M, Iso-Token K=64)
+
+skinparam shadowing false
+skinparam roundcorner 8
+skinparam defaultFontName "DejaVu Sans"
+skinparam defaultFontSize 11
+skinparam ArrowColor #4B5563
+skinparam packageStyle rectangle
+
+skinparam rectangle {
+  BackgroundColor #F9FAFB
+  BorderColor #9CA3AF
+}
+
+package "Row 1 — 300-Epoch Core Anchors (Sequential)" #F8FAFC {
+  rectangle "<b>a0_uniform64</b>\nUniform 8x8 Grid\nFiLM: off\nRoPE grid_scale: 8.0 (L=3)\nPool: cls | rho=1.00 (phys only)\nParams: 5.37M" as A0 #FFF7ED;line:D55E00
+  rectangle "<b>a1_fractal64</b>\nH1SS Quadtree (K=64)\nFiLM: 32-state fractal_frame\nRoPE grid_scale: 16.0 (L=4)\nPool: cls | rho=1.00 (phys only)\nParams: 5.39M (+0.29%)" as A1 #EFF6FF;line:0072B2
+  rectangle "<b>a1_fractal64_measure</b>\nH1SS Quadtree (K=64)\nFiLM: 32-state fractal_frame\nRoPE grid_scale: 16.0 (L=4)\nPool: Radon-Nikodym (measure)\nDual RoPE: rho=0.50" as A1M #ECFDF5;line:009E73
+}
+
+A0 -right-> A1 : "+H1SS +FiLM +2x RoPE Scale\n(JOINT anchor delta)"
+A1 -right-> A1M : "+MeasurePool +Dual RoPE\n(rho=1.00 -> 0.50)"
+
+package "Row 2 — Same-Schedule 100-Epoch Control" #F8FAFC {
+  rectangle "<b>a1_fractal64_100ep</b>\nAligned Cosine LR / tau / noise / beta\nReference baseline for all 100-ep Delta Top-1" as A1_100 #DBEAFE;line:0072B2
+}
+
+A1 ..> A1_100 : "re-run with\n100-ep schedule"
+
+package "Row 3 — 100-Epoch Funnel Isolation Branches (Prune Negative Switches)" #F8FAFC {
+  rectangle "<b>a0_scale16 (planned)</b>\nUniform 8x8 | FiLM: off\nRoPE grid_scale: 16.0 (L=4)\n<i>Isolates 2x RoPE Grid Scale</i>" as S16 #ECFDF5;line:059669
+  rectangle "<b>a3_film_off / a3_film_depth</b>\nH1SS K=64 | RoPE 16.0\nFiLM: off vs depth_only\n<i>Isolates 32-state FiLM & D4 Frame</i>" as FILM #F9FAFB;line:6B7280
+  rectangle "<b>a2_rho_{0.0, 0.25, 0.50, 0.75}</b>\nH1SS K=64 | FiLM: fractal_frame\nDual RoPE phys/topo sweep\n<i>Isolates Dual RoPE ratio rho</i>" as RHO #F9FAFB;line:6B7280
+  rectangle "<b>a3_{div_rms, pyr_conv,</b>\n<b>tree_bias, measure_bias}</b>\nSingle-switch ablations\n<i>Optional switch pruning</i>" as OPT #F9FAFB;line:6B7280
+}
+
+A0 -down-> S16 : "grid_scale\n8.0 -> 16.0"
+A1_100 -down-> FILM : "FiLM mode"
+A1_100 -down-> RHO : "phys ratio rho"
+A1_100 -down-> OPT : "single switch"
+
+note bottom of A1_100
+  Attribution Rule:
+  Do NOT compare 100-ep funnel runs against Epoch 100 of the 300-ep curve.
+  All 100-ep ablations report Delta Top-1 strictly vs. a1_fractal64_100ep.
+end note
+
+@enduml
