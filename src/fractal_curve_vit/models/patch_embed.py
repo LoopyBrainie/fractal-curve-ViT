@@ -172,13 +172,17 @@ class HilbertNativePatchEmbed(nn.Module):
             return images
         return images.contiguous(memory_format=torch.channels_last)
 
-    def forward(
+    def forward_with_internal_pre_film(
         self,
         images: Tensor,
         cand_grid: QuadtreeCandidateGrid,
         active_max_t: Tensor | int,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """返回 ``(x_all [B, N_cand, D], polar_stats [B, N_cand, 3], sigma_between [B, N_int])``。"""
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """返回 ``(x_all, polar_stats, sigma_between, normed_internal_detached)``。
+
+        ``normed_internal_detached [B, N_int, D]`` 为 Pre-FiLM 且 ``.detach()`` 的内部节点特征，
+        供 ``RegionScorer`` 在不耦合 FiLM 梯度的前提下仅对内部节点打分。
+        """
         shared = self.stem(self._ensure_channels_last(images))
         pyr_min = cand_grid.min_level
         pyr_max = cand_grid.max_capacity
@@ -191,7 +195,21 @@ class HilbertNativePatchEmbed(nn.Module):
                 [lvl.flatten(2).transpose(1, 2) for lvl in pyramid_levels], dim=1
             )
         normed = self.norm(node_feats)
+        n_int = cand_grid.num_internal
+        normed_internal_detached = normed[:, :n_int].detach()
         x_all = self.frame_film(normed, cand_grid.depths, cand_grid.d4_post_states)
+        return x_all, polar_stats, sigma_between, normed_internal_detached
+
+    def forward(
+        self,
+        images: Tensor,
+        cand_grid: QuadtreeCandidateGrid,
+        active_max_t: Tensor | int,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """返回 ``(x_all [B, N_cand, D], polar_stats [B, N_cand, 3], sigma_between [B, N_int])``。"""
+        x_all, polar_stats, sigma_between, _ = self.forward_with_internal_pre_film(
+            images, cand_grid, active_max_t
+        )
         return x_all, polar_stats, sigma_between
 
 

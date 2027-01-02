@@ -46,6 +46,7 @@ def build_phase2_model(config_name: str, num_classes: int = 100) -> torch.nn.Mod
         )
     k = 196 if "196" in config_name else (130 if "130" in config_name else 64)
     pool = "measure" if "measure" in config_name else "cls"
+    is_l5 = "l5" in config_name
     return FractalCurveViT(
         fractal_vit_config(
             dim=dim,
@@ -54,6 +55,8 @@ def build_phase2_model(config_name: str, num_classes: int = 100) -> torch.nn.Mod
             num_classes=num_classes,
             depth=12,
             override_num_tokens_k=k,
+            override_cand_max_level=5 if is_l5 else None,
+            rope_phys_ratio=0.375 if is_l5 else 0.50,
             pool=pool,  # type: ignore[arg-type]
             drop_path_rate=0.1,
         )
@@ -71,6 +74,7 @@ def main() -> None:
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--ema_decay", type=float, default=0.9998)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output_dir", type=Path, default=None)
     parser.add_argument("--resume", choices=("none", "auto"), default="auto")
     parser.add_argument("--save_every", type=int, default=10)
@@ -91,7 +95,9 @@ def main() -> None:
         ema.update(model)
         result = {"phase": 2, "config": args.config, "params": params, "train": t_metrics}
         if isinstance(model, FractalCurveViT):
-            result["eval"] = eval_step(ema.eval_model(), imgs, targets, amp_dtype=None)
+            e_m = eval_step(ema.eval_model(), imgs, targets, amp_dtype=None)
+            e_m.pop("p_split_sum", None)
+            result["eval"] = e_m
         print(json.dumps(result))
         return
 
@@ -112,6 +118,8 @@ def main() -> None:
         resume=args.resume,
         save_every=args.save_every,
         use_compile=args.compile,
+        seed=args.seed,
+        img_size=224,
         run_meta={"phase": 2, "dataset": args.dataset, "config": args.config, "aug": args.aug},
     )
     print(json.dumps(summary))

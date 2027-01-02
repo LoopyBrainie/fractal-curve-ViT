@@ -29,6 +29,8 @@ from torch.optim.lr_scheduler import LambdaLR
 from fractal_curve_vit.core.constants import (
     DEFAULT_MAX_GRAD_NORM,
     DEFAULT_WEIGHT_DECAY,
+    EMA_WARMUP_DENOMINATOR,
+    EMA_WARMUP_NUMERATOR,
     EPS,
     GRAD_SCALER_BACKOFF_FACTOR,
     GRAD_SCALER_GROWTH_INTERVAL,
@@ -146,12 +148,16 @@ def build_warmup_cosine_scheduler(
 
 
 class ModelEMA:
-    """纯参数 EMA：仅平滑 ``requires_grad`` 浮点参数，绝不平滑 ``measure_beta`` 等 buffer。"""
+    """纯参数 EMA：仅平滑 ``requires_grad`` 浮点参数，绝不平滑 ``measure_beta`` 等 buffer。
+
+    支持动态预热 ``d_t = min(decay, (1 + t) / (10 + t))`` 与 ``__num_updates__`` 持久化。
+    """
 
     def __init__(self, model: nn.Module, decay: float = 0.9998) -> None:
         if not (0.0 <= decay < 1.0):
             raise ValueError(f"ema decay must be in [0, 1), got {decay}")
         self.decay = float(decay)
+        self.num_updates: int = 0
         unwrapped = _unwrap_model(model)
         self.shadow: dict[str, Tensor] = {
             name: param.detach().clone().to(dtype=torch.float32)
@@ -163,15 +169,26 @@ class ModelEMA:
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
         unwrapped = _unwrap_model(model)
-        d = self.decay
+        t = float(self.num_updates)
+        d = min(
+            self.decay,
+            (EMA_WARMUP_NUMERATOR + t) / (EMA_WARMUP_DENOMINATOR + t),
+        )
         for name, param in unwrapped.named_parameters():
             if name in self.shadow:
                 self.shadow[name].mul_(d).add_(param.detach().to(dtype=torch.float32), alpha=1.0 - d)
+        self.num_updates += 1
 
     def state_dict(self) -> dict[str, Tensor]:
-        return {k: v.detach().clone() for k, v in self.shadow.items()}
+        out = {k: v.detach().clone() for k, v in self.shadow.items()}
+        out["__num_updates__"] = torch.tensor(self.num_updates, dtype=torch.long)
+        return out
 
     def load_state_dict(self, state: dict[str, Tensor]) -> None:
+        if "__num_updates__" in state:
+            self.num_updates = int(state["__num_updates__"].item())
+        else:
+            self.num_updates = 0
         for k, v in state.items():
             if k in self.shadow:
                 self.shadow[k].copy_(v.to(device=self.shadow[k].device, dtype=torch.float32))
@@ -285,7 +302,7 @@ def _compute_depth_stratified_spatial_kl(
     internal_depths: Tensor,
 ) -> float:
     """只读深度分层空间 KL：``∑_l (m_l / m) · KL(q_hat_l ‖ U(4^l))``。"""
-    p_bar = p_split.to(dtype=torch.float32).mean(dim=0)
+    p_bar = p_split.to(dtype=torch.float32).mean(dim=0) if p_split.ndim == 2 else p_split.to(dtype=torch.float32)
     m_total = float(p_bar.sum().item())
     if m_total <= EPS:
         return 0.0
@@ -296,7 +313,7 @@ def _compute_depth_stratified_spatial_kl(
         m_l = float(p_l.sum().item())
         if m_l <= EPS:
             continue
-        q_hat = p_l / (m_l + EPS)
+        q_hat = p_l / m_l
         n_l = int(p_l.numel())
         u_l = 1.0 / float(n_l)
         kl_l = float((q_hat * torch.log((q_hat.clamp(min=EPS)) / u_l)).sum().item())
@@ -431,25 +448,36 @@ def eval_step(
         topk_idx = logits_fp32.topk(k_top, dim=-1).indices
         top5 = (topk_idx == hard_targets.unsqueeze(-1)).any(dim=-1).to(dtype=torch.float32).mean()
 
+        bsz = int(images.shape[0])
+        num_pairs = bsz * (bsz - 1) // 2
+
         depth_dist: dict[int, float] = {}
+        depth_counts: dict[int, int] = {}
         if stats.selected_depths is not None and stats.selected_depths.numel() > 0:
             valid = stats.selected_depths >= 1
             if bool(valid.any().item()):
                 vals = stats.selected_depths[valid]
                 max_l = int(getattr(unwrapped, "cand_max_capacity", 4))
-                hist = torch.bincount(vals.reshape(-1), minlength=max_l + 1).float()
-                hist = hist / hist.sum().clamp(min=1.0)
-                depth_dist = {
-                    idx: float(prob) for idx, prob in enumerate(hist.tolist()) if prob > 0.0
-                }
+                counts_t = torch.bincount(vals.reshape(-1), minlength=max_l + 1)
+                total_c = float(counts_t.sum().clamp(min=1).item())
+                for idx, cnt in enumerate(counts_t.tolist()):
+                    if cnt > 0:
+                        depth_counts[idx] = int(cnt)
+                        depth_dist[idx] = float(cnt) / total_c
 
         hard_iou = 0.0
         spatial_kl = 0.0
         eta_bet = 1.0
+        p_split_sum: Tensor | None = None
+        max_soft_budget_err = 0.0
         cand_grid = getattr(unwrapped, "candidate_grid", None)
         if stats.is_split is not None and stats.is_split.numel() > 0:
             hard_iou = _compute_hard_pairwise_iou(stats.is_split)
             if stats.p_split is not None and cand_grid is not None:
+                p_f = stats.p_split.detach().to(dtype=torch.float32)
+                p_split_sum = p_f.sum(dim=0).cpu()
+                m_target = stats.is_split.to(dtype=torch.float32).sum(dim=-1)
+                max_soft_budget_err = float((p_f.sum(dim=-1) - m_target).abs().max().item())
                 spatial_kl = _compute_depth_stratified_spatial_kl(
                     stats.p_split, cand_grid.internal_depths
                 )
@@ -473,14 +501,49 @@ def eval_step(
             "loss": float(loss.detach().item()),
             "top1": float(top1.detach().item()),
             "top5": float(top5.detach().item()),
+            "batch_size": bsz,
+            "num_pairs": num_pairs,
             "depth_distribution": depth_dist,
+            "depth_counts": depth_counts,
             "hard_pairwise_iou": hard_iou,
             "spatial_kl": spatial_kl,
+            "p_split_sum": p_split_sum,
+            "max_soft_budget_err": max_soft_budget_err,
             "eta_bet": eta_bet,
             "n_eff": n_eff,
         }
     finally:
         model.train(was_training)
+
+
+@torch.no_grad()
+def extract_model_telemetry(model: nn.Module) -> dict[str, Any]:
+    """宿主边界只读内省：提取路由器、平滑核与同伦测度偏置标量快照（零热路径同步）。"""
+    unwrapped = _unwrap_model(model)
+    snap: dict[str, Any] = {}
+    scorer = getattr(unwrapped, "region_scorer", None)
+    if scorer is not None:
+        snap["depth_bias"] = [
+            float(v) for v in scorer.depth_bias.weight.detach().float().squeeze(-1).cpu().tolist()
+        ]
+        snap["rd_prior_weight"] = float(scorer.rd_prior_weight.detach().float().cpu().item())
+    splitter = getattr(unwrapped, "candidate_splitter", None)
+    if splitter is not None and hasattr(splitter, "smoother"):
+        theta = splitter.smoother.theta.detach().float().cpu()
+        snap["smoother_theta"] = [float(v) for v in theta.tolist()]
+        a = torch.sigmoid(theta) / 16.0
+        snap["smoother_w0"] = float((1.0 - 4.0 * a.sum()).item())
+    blocks = getattr(unwrapped, "blocks", None)
+    if blocks is not None:
+        dmu_means: list[float] = []
+        for blk in blocks:
+            attn = getattr(blk, "attention", None)
+            dmu = getattr(attn, "delta_mu_h", None)
+            if dmu is not None:
+                dmu_means.append(float(dmu.detach().float().mean().cpu().item()))
+        if dmu_means:
+            snap["delta_mu_h_mean"] = dmu_means
+    return snap
 
 
 def save_checkpoint(
@@ -572,6 +635,7 @@ __all__ = [
     "configure_cuda",
     "derive_step_schedule",
     "eval_step",
+    "extract_model_telemetry",
     "fractal_grad_scaler",
     "load_checkpoint",
     "save_checkpoint",

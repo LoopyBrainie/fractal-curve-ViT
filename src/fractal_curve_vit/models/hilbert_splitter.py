@@ -23,10 +23,12 @@ from torch import Tensor
 
 from fractal_curve_vit.core.constants import (
     D4_SMOOTHER_KERNEL_PARAMS,
+    D4_SMOOTHER_LOGIT_INIT,
     EPS,
     SPLITTER_NOISE_START,
     SPLITTER_TEMP_START,
     TREE_DP_TAU,
+    TREE_ENVELOPE_TAU,
 )
 from fractal_curve_vit.models.quadtree_candidates import QuadtreeCandidateGrid
 
@@ -45,20 +47,29 @@ class SplitDecision:
 
 
 class D4SymmetricSmoother2D(nn.Module):
-    """跨层共享 3 参数 2D ``D_4`` 对称 3×3 分数平滑核（``ndim < 2`` 自动入 ``no_decay``）。"""
+    """跨层共享 2 参数 2D ``D_4`` 对称 3×3 分数平滑核（``replicate`` 填充，单位直流，``no_decay``）。
+
+    参数化：``a_k = sigmoid(theta_k) / 16``（初值 ``theta_k = -4.0``），
+    中心权 ``w_0 = 1 - 4*a_1 - 4*a_2 ≈ 0.991``，满足 ``∑K ≡ 1`` 且初始梯度非零。
+    """
 
     def __init__(self) -> None:
         super().__init__()
-        self.delta_w = nn.Parameter(
-            torch.zeros(D4_SMOOTHER_KERNEL_PARAMS, dtype=torch.float32)
+        self.theta = nn.Parameter(
+            torch.full(
+                (D4_SMOOTHER_KERNEL_PARAMS,),
+                D4_SMOOTHER_LOGIT_INIT,
+                dtype=torch.float32,
+            )
         )
 
     def _build_kernel(self, dtype: torch.dtype, device: torch.device) -> Tensor:
-        dw0, dw1, dw2 = self.delta_w.to(device=device, dtype=dtype).unbind(0)
-        one = torch.ones_like(dw0)
-        row0 = torch.stack((dw2, dw1, dw2))
-        row1 = torch.stack((dw1, one + dw0, dw1))
-        row2 = torch.stack((dw2, dw1, dw2))
+        a = torch.sigmoid(self.theta.to(device=device, dtype=dtype)) / 16.0
+        a1, a2 = a.unbind(0)
+        w0 = 1.0 - 4.0 * a1 - 4.0 * a2
+        row0 = torch.stack((a2, a1, a2))
+        row1 = torch.stack((a1, w0, a1))
+        row2 = torch.stack((a2, a1, a2))
         return torch.stack((row0, row1, row2)).view(1, 1, 3, 3)
 
     def forward(self, internal_scores: Tensor, cand_grid: QuadtreeCandidateGrid) -> Tensor:
@@ -69,7 +80,7 @@ class D4SymmetricSmoother2D(nn.Module):
         for offset, count, side in cand_grid.level_slices[:-1]:
             grid = internal_scores[:, offset : offset + count].view(bsz, 1, side, side)
             if side >= 2:
-                padded = F.pad(grid, (1, 1, 1, 1), mode="reflect")
+                padded = F.pad(grid, (1, 1, 1, 1), mode="replicate")
                 smoothed = F.conv2d(padded, kernel)
             else:
                 smoothed = grid * kernel[:, :, 1:2, 1:2]
@@ -116,20 +127,25 @@ def _tree_log_mean_exp_backup(
     return torch.cat([v_by_level[li] for li in range(num_int_levels)], dim=1)
 
 
-def _conditional_log_chain(
-    z_tilde: Tensor,
+def _soft_min_prefix_envelope(
+    v_bounded: Tensor,
     cand_grid: QuadtreeCandidateGrid,
+    tau_env: float = TREE_ENVELOPE_TAU,
 ) -> Tensor:
-    """FP32 条件对数概率链：``ℓ_split(u) = ∑_{a ⪯ u} -softplus(-z_tilde(a))``。"""
-    step_log_p = -F.softplus(-z_tilde)
-    if len(cand_grid.level_slices) <= 2:
-        return step_log_p
+    """FP32 差分 ``softplus`` 递推 Soft-Min 前缀包络（严格保证 ``ℓ_child <= ℓ_parent``）。
 
+    ``out(c) = parent(c) - τ_env · softplus((parent(c) - local(c)) / τ_env)``
+    在 ``float32`` 下消除朴素 ``-τ·logsumexp(-V/τ)`` 的 ``+1 ULP`` 越界。
+    """
+    if len(cand_grid.level_slices) <= 2:
+        return v_bounded
+
+    inv_tau = 1.0 / max(float(tau_env), EPS)
     num_int_levels = len(cand_grid.level_slices) - 1
     out_by_level: dict[int, Tensor] = {}
     for li in range(num_int_levels):
         offset, count, _ = cand_grid.level_slices[li]
-        local = step_log_p[:, offset : offset + count]
+        local = v_bounded[:, offset : offset + count]
         if li == 0:
             out_by_level[li] = local
         else:
@@ -138,7 +154,7 @@ def _conditional_log_chain(
             parent_l = out_by_level[li - 1].gather(
                 1, p_idx.unsqueeze(0).expand(local.shape[0], -1)
             )
-            out_by_level[li] = parent_l + local
+            out_by_level[li] = parent_l - tau_env * F.softplus((parent_l - local) * inv_tau)
     return torch.cat([out_by_level[li] for li in range(num_int_levels)], dim=1)
 
 
@@ -205,16 +221,18 @@ class _SafeguardedNewtonBisectionIFT(torch.autograd.Function):
         for _ in range(6):
             p = torch.sigmoid((l32 - lam) * inv_tau) * active_f
             f_val = p.sum(dim=-1, keepdim=True) - m_safe
-            # 更新夹逼区间
+            # 更新夹逼区间（严格 < 0 避免 f_val == 0 时破坏不动点）
             lo = torch.where(f_val > 0.0, lam, lo)
-            hi = torch.where(f_val <= 0.0, lam, hi)
-            # Newton 步（df/dλ = -∑ p(1-p)/τ）
+            hi = torch.where(f_val < 0.0, lam, hi)
+            # Newton 步（df/dλ = -∑ p(1-p)/τ）与无魔数 IEEE-754 亚 ULP 不动点检测
             w = (p * (1.0 - p)) * active_f
-            denom = w.sum(dim=-1, keepdim=True).clamp(min=EPS)
+            w_sum = w.sum(dim=-1, keepdim=True)
+            denom = w_sum.clamp(min=EPS)
             lam_newton = lam + (f_val * tau_safe) / denom
             mid = 0.5 * (lo + hi)
             in_bracket = (lam_newton > lo) & (lam_newton < hi)
-            lam = torch.where(in_bracket, lam_newton, mid)
+            stalled = (f_val == 0.0) | ((lam_newton == lam) & (w_sum > EPS))
+            lam = torch.where(stalled, lam, torch.where(in_bracket, lam_newton, mid))
 
         p_int = torch.sigmoid((l32 - lam) * inv_tau) * active_f
         p_out = torch.where(is_zero, torch.zeros_like(p_int), p_int)
@@ -308,9 +326,11 @@ class HilbertOptimalSplitter(nn.Module):
                 x_u = v_int + self.noise_scale.to(device=device, dtype=torch.float32) * logistic_noise
             else:
                 x_u = v_int
-            # 4. 代数软符号 + FP32 条件对数概率链
-            z_tilde = (8.0 * x_u) / torch.sqrt(64.0 + x_u.square())
-            l_split = _conditional_log_chain(z_tilde, cand_grid)
+            # 4. 保序限幅软符号 + FP32 差分 softplus Soft-Min 前缀包络
+            v_bounded = (8.0 * x_u) / torch.sqrt(64.0 + x_u.square())
+            l_split = _soft_min_prefix_envelope(
+                v_bounded, cand_grid, tau_env=TREE_ENVELOPE_TAU
+            )
             # 5. 6 步 Safeguarded Newton-Bisection + 无量纲 IFT
             p_split = _SafeguardedNewtonBisectionIFT.apply(
                 l_split, m_t, active_mask, self.newton_tau
@@ -356,86 +376,150 @@ class HilbertOptimalSplitter(nn.Module):
         )
 
 
+def _spherical_agg(children: Tensor, weights: Tensor) -> Tensor:
+    """对称 ``+EPS`` 保半径球面聚合（``children: [B, N, 4, D]``, ``weights: [B, N, 4]``）。
+
+    ``SphericalAgg({y_q}, w) = (y_bar / sqrt(mean(y_bar^2) + EPS)) * sum(w_q * sqrt(mean(y_q^2) + EPS))``
+    """
+    w = weights.unsqueeze(-1)
+    y_bar = (w * children).sum(dim=2)
+    r_children = torch.sqrt(children.square().mean(dim=-1, keepdim=True) + EPS)
+    r_target = (w * r_children).sum(dim=2)
+    inv_r_bar = torch.rsqrt(y_bar.square().mean(dim=-1, keepdim=True) + EPS)
+    return (y_bar * inv_r_bar) * r_target
+
+
 def attach_ste2c_counterfactual(
     x_all: Tensor,
     decision: SplitDecision,
     w_ch: Tensor,
     cand_grid: QuadtreeCandidateGrid,
+    *,
+    scale_by_leaf_count: bool = False,
 ) -> Tensor:
-    """多跳望远镜反事实切向桥接 ``STE-2c``（纯张量无状态，前向零扰动）。
+    """前沿解耦保半径球面 ``STE-2c`` 望远镜反事实切向桥接（仅在 ``[B, K]`` 入选叶求导）。
 
-    自底向上虚拟聚合：
-        ``d = L_cand``: ``Φ_v = x_v.detach()``
-        ``d = L_cand - 1 .. 1``: ``Φ_u = ∑_{q=0}^3 w_{u,q} Φ_{c_q(u)}``
-
-    入选叶 ``v``（深度 ``d_v``，祖先链 ``a_1, ..., a_{d_v-1}``，记 ``a_{d_v} := v``，
-    ``δp_u := p_split(u) - p_split(u).detach()``）：
-        ``x_tilde[v] = x_v + ∑_{k=1}^{d_v-1} δp_{a_k(v)} · (Φ_{a_{k+1}(v)} - x_{a_k(v)}).detach()``
-        ``             + 1[d_v < L_cand] · δp_v · (Φ_v - x_v).detach()``
+    - ``with torch.no_grad():`` 内用 ``w_ch``（``probe_child_weights``）做保半径球面聚合，
+      同时计算虚拟前瞻 ``phi_int [B, N_int, D]`` 与已实现分裂子树聚合 ``x_real_all [B, N_cand, D]``；
+    - 脱离 ``no_grad`` 后仅在 ``[B, K]`` 入选叶子的未分裂前沿项与祖先跳上聚集切向残差；
+    - ``scale_by_leaf_count=True`` 时（仅 ``pool == "cls" and not use_attn_measure_bias``）
+      按 ``leaf_count_int[pa]`` 归一化祖先跳梯度，``pool == "measure"`` 时保持鞅面积守恒不除叶数。
     """
     bsz, _, dim = x_all.shape
+    n_cand = cand_grid.num_candidates
     n_int = cand_grid.num_internal
     device = x_all.device
     dtype = x_all.dtype
 
-    x_det = x_all.detach()
-    w32 = w_ch.detach().to(device=device, dtype=torch.float32)
-
-    # 1. 自底向上计算 Φ_u（保存在 FP32 以保证差分数值稳定）
     num_levels = len(cand_grid.level_slices)
-    phi_by_level: dict[int, Tensor] = {}
-    last_off, last_cnt, _ = cand_grid.level_slices[-1]
-    phi_by_level[num_levels - 1] = x_det[:, last_off : last_off + last_cnt].to(torch.float32)
+    sel_idx = decision.selected_idx  # [B, K]
+    sel_idx_exp = sel_idx.unsqueeze(-1).expand(-1, -1, dim)
+    x_leaves = x_all.gather(1, sel_idx_exp)
+    valid_leaf = (decision.leaf_depths >= 1).to(dtype=dtype).unsqueeze(-1)
 
-    for li in range(num_levels - 2, -1, -1):
-        off, cnt, _ = cand_grid.level_slices[li]
-        c_off, _, _ = cand_grid.level_slices[li + 1]
-        c_local = cand_grid.child_idx[off : off + cnt] - c_off  # [cnt, 4]
-        phi_child_lv = phi_by_level[li + 1]  # [B, c_cnt, D]
-        phi_children = phi_child_lv[:, c_local]  # [B, cnt, 4, D]
-        w_lv = w32[:, off : off + cnt].unsqueeze(-1)  # [B, cnt, 4, 1]
-        phi_by_level[li] = (w_lv * phi_children).sum(dim=2)
+    if n_int == 0:
+        return x_leaves * valid_leaf
 
-    phi_all = torch.cat([phi_by_level[li] for li in range(num_levels)], dim=1)  # [B, N_cand, D]
+    with torch.no_grad():
+        x_det32 = x_all.detach().to(dtype=torch.float32)
+        w32 = w_ch.detach().to(device=device, dtype=torch.float32)
+        is_split_det = decision.is_split.detach()  # [B, N_int]
 
-    # 2. 对全节点构造望远镜反事实增量 delta_x（纯张量逐层传播，≤ 3 跳）
+        # 1. 自底向上计算虚拟前瞻 phi_int、已实现聚合 x_real_all 与活跃叶计数 leaf_count_int
+        phi_by_level: dict[int, Tensor] = {}
+        x_real_by_level: dict[int, Tensor] = {}
+        lc_by_level: dict[int, Tensor] = {}
+
+        last_off, last_cnt, _ = cand_grid.level_slices[-1]
+        x_last = x_det32[:, last_off : last_off + last_cnt]
+        phi_by_level[num_levels - 1] = x_last
+        x_real_by_level[num_levels - 1] = x_last
+        lc_by_level[num_levels - 1] = torch.ones(
+            bsz, last_cnt, device=device, dtype=torch.float32
+        )
+
+        for li in range(num_levels - 2, -1, -1):
+            off, cnt, _ = cand_grid.level_slices[li]
+            c_off, _, _ = cand_grid.level_slices[li + 1]
+            c_local = cand_grid.child_idx[off : off + cnt] - c_off  # [cnt, 4]
+            w_lv = w32[:, off : off + cnt]  # [B, cnt, 4]
+
+            phi_children = phi_by_level[li + 1][:, c_local]  # [B, cnt, 4, D]
+            phi_lv = _spherical_agg(phi_children, w_lv)
+            phi_by_level[li] = phi_lv
+
+            x_real_children = x_real_by_level[li + 1][:, c_local]
+            x_real_agg = _spherical_agg(x_real_children, w_lv)
+            split_lv = is_split_det[:, off : off + cnt].unsqueeze(-1)
+            x_self_lv = x_det32[:, off : off + cnt]
+            x_real_by_level[li] = torch.where(split_lv, x_real_agg, x_self_lv)
+
+            if scale_by_leaf_count:
+                lc_children = lc_by_level[li + 1][:, c_local]  # [B, cnt, 4]
+                lc_sum = lc_children.sum(dim=-1)
+                lc_by_level[li] = torch.where(
+                    is_split_det[:, off : off + cnt],
+                    lc_sum.clamp(min=1.0),
+                    torch.ones_like(lc_sum),
+                )
+
+        phi_int = torch.cat(
+            [phi_by_level[li] for li in range(num_levels - 1)], dim=1
+        )  # [B, N_int, D]
+        x_real_all = torch.cat(
+            [x_real_by_level[li] for li in range(num_levels)], dim=1
+        )  # [B, N_cand, D]
+        x_det_int = x_det32[:, :n_int]
+        diff_self_int = phi_int - x_det_int  # [B, N_int, D]
+
+        leaf_count_int = (
+            torch.cat([lc_by_level[li] for li in range(num_levels - 1)], dim=1).clamp(min=1.0)
+            if scale_by_leaf_count
+            else None
+        )
+
+    # 2. 脱离 no_grad，仅在 [B, K] 入选叶子及其祖先链上聚集 STE-2c 切向增量
     delta_p = (decision.p_split - decision.p_split.detach()).to(dtype=torch.float32)  # [B, N_int]
-    acc_by_level: dict[int, Tensor] = {}
-    for li in range(num_levels):
-        off, cnt, _ = cand_grid.level_slices[li]
-        if li == 0:
-            # d_v = 1: 无祖先求和项
-            acc_by_level[li] = x_all.new_zeros(bsz, cnt, dim, dtype=torch.float32)
-        else:
-            p_off = cand_grid.level_slices[li - 1][0]
-            p_global = cand_grid.parent_idx[off : off + cnt]  # [cnt]
-            p_local = p_global - p_off
-            # 继承父节点的祖先累计项
-            parent_acc = acc_by_level[li - 1][:, p_local]
-            # 叠加父节点这一跳：δp_{parent} * (Φ_{node} - x_{parent}).detach()
-            dp_parent = delta_p[:, p_global].unsqueeze(-1)  # [B, cnt, 1]
-            diff_parent = (phi_all[:, off : off + cnt] - x_det[:, p_global].to(torch.float32))
-            acc_by_level[li] = parent_acc + dp_parent * diff_parent
+    is_valid_leaf_b = decision.leaf_depths >= 1  # [B, K]
 
-    # 3. 叠加自身项：1[d_v < L_cand] * δp_v * (Φ_v - x_v).detach()
-    delta_chunks: list[Tensor] = []
-    for li in range(num_levels):
-        off, cnt, _ = cand_grid.level_slices[li]
-        if li < num_levels - 1:
-            dp_self = delta_p[:, off : off + cnt].unsqueeze(-1)
-            diff_self = phi_all[:, off : off + cnt] - x_det[:, off : off + cnt].to(torch.float32)
-            delta_chunks.append(acc_by_level[li] + dp_self * diff_self)
-        else:
-            delta_chunks.append(acc_by_level[li])
+    # (a) 未分裂前沿内部叶自身项: 1[0 <= v < n_int] * δp_v * (Φ_v - x_v).detach()
+    is_internal = (sel_idx < n_int) & is_valid_leaf_b
+    sel_int_safe = sel_idx.clamp(max=n_int - 1)
+    dp_self = delta_p.gather(1, sel_int_safe).unsqueeze(-1)  # [B, K, 1]
+    diff_self = diff_self_int.gather(
+        1, sel_int_safe.unsqueeze(-1).expand(-1, -1, dim)
+    )
+    delta_leaves = torch.where(
+        is_internal.unsqueeze(-1),
+        dp_self * diff_self,
+        torch.zeros_like(diff_self),
+    )
 
-    delta_all = torch.cat(delta_chunks, dim=1).to(dtype=dtype)
+    # (b) 已分裂祖先跳: 严格做 valid = active_hop & (pa >= 0) 与 pa.clamp(min=0) 掩码安全回溯
+    parent_idx = cand_grid.parent_idx  # [N_cand] (-1 for d=min_level)
+    cur = sel_idx
+    active_hop = is_valid_leaf_b
+    for _ in range(num_levels - 1):
+        pa = parent_idx[cur]  # [B, K]
+        valid = active_hop & (pa >= 0)
+        pa_safe = pa.clamp(min=0)  # 保证 gather / 索引无负数
+        pa_exp = pa_safe.unsqueeze(-1).expand(-1, -1, dim)
+        cur_exp = cur.unsqueeze(-1).expand(-1, -1, dim)
 
-    # 4. 聚集到入选叶子并保持 padding 槽位为 0
-    sel_idx = decision.selected_idx.unsqueeze(-1).expand(-1, -1, dim)
-    x_leaves = x_all.gather(1, sel_idx)
-    delta_leaves = delta_all.gather(1, sel_idx)
-    valid = (decision.leaf_depths >= 1).to(dtype=dtype).unsqueeze(-1)
-    return (x_leaves + delta_leaves) * valid
+        dp_pa = delta_p.gather(1, pa_safe).unsqueeze(-1)  # [B, K, 1]
+        x_real_cur = x_real_all.gather(1, cur_exp)  # [B, K, D]
+        x_det_pa = x_det_int.gather(1, pa_exp)  # [B, K, D]
+        hop = dp_pa * (x_real_cur - x_det_pa)
+        if leaf_count_int is not None:
+            lc_pa = leaf_count_int.gather(1, pa_safe).unsqueeze(-1)
+            hop = hop / lc_pa
+        delta_leaves = delta_leaves + torch.where(
+            valid.unsqueeze(-1), hop, torch.zeros_like(hop)
+        )
+        cur = pa_safe
+        active_hop = valid
+
+    return (x_leaves + delta_leaves.to(dtype=dtype)) * valid_leaf
 
 
 __all__ = [

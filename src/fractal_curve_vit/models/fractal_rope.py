@@ -68,7 +68,7 @@ class Cartesian2DRoPE(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         """预计算 ``(cos_phi, sin_phi)``，形状各为 ``[..., dim // 2]``（FP32）。"""
         with torch.amp.autocast(device_type=coords.device.type, enabled=False):
-            pos = coords.to(dtype=torch.float32) * float(grid_scale)
+            pos = (coords.to(dtype=torch.float32) - 0.5) * float(grid_scale)
             freqs = self.freqs.to(device=coords.device, dtype=torch.float32)
             phi_x = pos[..., 0:1] * freqs
             phi_y = pos[..., 1:2] * freqs
@@ -165,11 +165,18 @@ class DirectionAwareSubspacedRoPE(nn.Module):
         self,
         q_loc: Tensor,
         depths: Tensor,
+        std_quads: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
-        """在 FP32 下计算 ``(cos, sin)``，形状 ``[..., dim // 2]``。"""
+        """在 FP32 下计算 ``(cos, sin)``，形状 ``[..., dim // 2]``。
+
+        若传入静态预计算的 ``std_quads``，直接跳过 ``L`` 步 D4 状态机递推。
+        """
         with torch.amp.autocast(device_type=q_loc.device.type, enabled=False):
-            _, std_quads = self._compute_d4_states_and_geom(q_loc[..., : self.l_active])
-            base_theta = self.base_angles.to(device=q_loc.device, dtype=torch.float32)[std_quads]
+            if std_quads is None:
+                _, quads = self._compute_d4_states_and_geom(q_loc[..., : self.l_active])
+            else:
+                quads = std_quads[..., : self.l_active].to(device=q_loc.device, dtype=torch.long)
+            base_theta = self.base_angles.to(device=q_loc.device, dtype=torch.float32)[quads]
             freq_mod = self.inv_freq.to(device=q_loc.device, dtype=torch.float32).unsqueeze(0) * (
                 1.0 + self.delta_omega.to(device=q_loc.device, dtype=torch.float32)
             )  # [l_active, num_freqs]
@@ -182,15 +189,31 @@ class DirectionAwareSubspacedRoPE(nn.Module):
             sin_t = torch.sin(theta).reshape(*q_loc.shape[:-1], self.dim // 2)
             return cos_t, sin_t
 
+    def apply_precomputed(
+        self,
+        x: Tensor,
+        cos_t: Tensor,
+        sin_t: Tensor,
+    ) -> Tensor:
+        """在 FP32 岛内复用预计算 ``(cos_t, sin_t)`` 对 ``x`` 执行复对旋转后回原 dtype。"""
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            out = _rotate_pairs_fp32(
+                x.to(dtype=torch.float32),
+                cos_t.to(device=x.device, dtype=torch.float32),
+                sin_t.to(device=x.device, dtype=torch.float32),
+            )
+        return out.to(dtype=x.dtype)
+
     def apply_rotation(
         self,
         x: Tensor,
         q_loc: Tensor,
         depths: Tensor,
+        std_quads: Tensor | None = None,
     ) -> Tensor:
         """``x: [B, H, N, dim]``, ``q_loc: [B, N, l_active]``, ``depths: [B, N]``。"""
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            cos_t, sin_t = self.precompute_cos_sin(q_loc, depths)
+            cos_t, sin_t = self.precompute_cos_sin(q_loc, depths, std_quads=std_quads)
             out = _rotate_pairs_fp32(x.to(dtype=torch.float32), cos_t, sin_t)
         return out.to(dtype=x.dtype)
 
@@ -199,8 +222,9 @@ class DirectionAwareSubspacedRoPE(nn.Module):
         x: Tensor,
         q_loc: Tensor,
         depths: Tensor,
+        std_quads: Tensor | None = None,
     ) -> Tensor:
-        return self.apply_rotation(x, q_loc, depths)
+        return self.apply_rotation(x, q_loc, depths, std_quads=std_quads)
 
 
 __all__ = [

@@ -28,6 +28,7 @@ from fractal_curve_vit.core.constants import (
     K_MAX_HARD_LIMIT,
     K_MIN_HARD_LIMIT,
     MEASURE_HOMOTOPY_END,
+    ROPE_DEFAULT_GRID_SCALE,
     SPLITTER_NOISE_END,
     SPLITTER_NOISE_START,
     SPLITTER_TEMP_END,
@@ -94,7 +95,7 @@ class FractalViTConfig:
     use_pyramid_conv: bool = False
     frame_film_mode: FrameFiLMMode = "fractal_frame"
     use_tree_bias: bool = False
-    use_attn_measure_bias: bool = False
+    use_attn_measure_bias: bool | None = None
     align_gelu_variance: bool = False
     enable_nan_grad_hooks: bool = False
     # Gate 4 受控消融覆写（默认为 None；非 None 在 derive_static_spec 中校验 T3 硬边界）
@@ -102,6 +103,7 @@ class FractalViTConfig:
     override_num_tokens_k: int | None = None
     override_cand_max_level: int | None = None
     override_uniform_grid_level: int | None = None
+    override_rope_grid_scale: float | None = None
 
     def __post_init__(self) -> None:
         derive_static_spec(self)
@@ -124,6 +126,7 @@ class StaticModelSpec:
     static_k: int
     m_budget: int
     rope_grid_scale: float
+    use_attn_measure_bias: bool
     drop_path_rates: tuple[float, ...]
 
 
@@ -387,7 +390,27 @@ def derive_static_spec(config: FractalViTConfig) -> StaticModelSpec:
             )
         mlp_dim = config.override_mlp_dim
 
-    # 4. DropPath 线性递增序列
+    # 4. Gate 4: override_rope_grid_scale 校验与解耦派生（默认统一 ROPE_DEFAULT_GRID_SCALE = 16.0）
+    if config.override_rope_grid_scale is None:
+        rope_grid_scale = float(ROPE_DEFAULT_GRID_SCALE)
+    else:
+        if not (
+            math.isfinite(config.override_rope_grid_scale)
+            and config.override_rope_grid_scale > 0.0
+        ):
+            raise ValueError(
+                f"override_rope_grid_scale must be finite and > 0, got {config.override_rope_grid_scale}"
+            )
+        rope_grid_scale = float(config.override_rope_grid_scale)
+
+    # 5. use_attn_measure_bias 默认随 pool="measure" 联动开启，pool="cls" 默认关闭
+    use_attn_measure_bias = (
+        (config.pool == "measure")
+        if config.use_attn_measure_bias is None
+        else bool(config.use_attn_measure_bias)
+    )
+
+    # 6. DropPath 线性递增序列
     if config.depth == 0:
         drop_path_rates: tuple[float, ...] = ()
     elif config.depth == 1:
@@ -410,7 +433,8 @@ def derive_static_spec(config: FractalViTConfig) -> StaticModelSpec:
         num_internal_cap=num_internal_cap,
         static_k=static_k,
         m_budget=m_budget,
-        rope_grid_scale=float(1 << cand_max_capacity),
+        rope_grid_scale=rope_grid_scale,
+        use_attn_measure_bias=use_attn_measure_bias,
         drop_path_rates=drop_path_rates,
     )
 
@@ -461,13 +485,14 @@ def vit_baseline_config(
     depth: int = 12,
     override_uniform_grid_level: int | None = None,
     override_mlp_dim: int | None = None,
+    override_rope_grid_scale: float | None = None,
     rope_phys_ratio: float | None = 1.0,
     ffn_type: FFNType = "swiglu",
     use_divisive_rms: bool = False,
     use_pyramid_conv: bool = False,
     frame_film_mode: FrameFiLMMode = "off",
     use_tree_bias: bool = False,
-    use_attn_measure_bias: bool = False,
+    use_attn_measure_bias: bool | None = False,
     align_gelu_variance: bool = False,
     drop_path_rate: float = 0.0,
     dropout: float = 0.0,
@@ -496,6 +521,7 @@ def vit_baseline_config(
         enable_nan_grad_hooks=False,
         override_mlp_dim=override_mlp_dim,
         override_uniform_grid_level=override_uniform_grid_level,
+        override_rope_grid_scale=override_rope_grid_scale,
     )
 
 
@@ -511,6 +537,7 @@ def fractal_vit_config(
     override_mlp_dim: int | None = None,
     override_cand_max_level: int | None = None,
     override_num_tokens_k: int | None = None,
+    override_rope_grid_scale: float | None = None,
     splitter_type: SplitterType = "h1ss",
     rope_phys_ratio: float | None = 0.50,
     pool: PoolMode = "cls",
@@ -519,7 +546,7 @@ def fractal_vit_config(
     use_pyramid_conv: bool = False,
     frame_film_mode: FrameFiLMMode = "fractal_frame",
     use_tree_bias: bool = False,
-    use_attn_measure_bias: bool = False,
+    use_attn_measure_bias: bool | None = None,
     align_gelu_variance: bool = False,
     drop_path_rate: float = 0.0,
     dropout: float = 0.0,
@@ -550,6 +577,7 @@ def fractal_vit_config(
         override_mlp_dim=override_mlp_dim,
         override_num_tokens_k=override_num_tokens_k,
         override_cand_max_level=override_cand_max_level,
+        override_rope_grid_scale=override_rope_grid_scale,
     )
 
 

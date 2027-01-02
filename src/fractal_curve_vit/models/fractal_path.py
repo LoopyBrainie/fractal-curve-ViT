@@ -24,6 +24,7 @@ class FractalGeometry:
     q_loc: Tensor  # [..., l_active] int64
     depths: Tensor  # [...] int64 (-1=padding, 0=CLS, >=1=patch)
     root_id: Tensor  # [...] int64 (单根恒 0)
+    std_quads: Tensor | None = None  # [..., l_active] int64 静态预计算 D4 几何象限
 
     def gather(self, indices: Tensor) -> "FractalGeometry":
         """沿节点维（``[N_cand, ...]``）按 ``indices [B, K]`` 聚集为 ``[B, K, ...]``。"""
@@ -35,6 +36,9 @@ class FractalGeometry:
         def _exp(t: Tensor) -> Tensor:
             return t.unsqueeze(0).expand(bsz, *t.shape)
 
+        gathered_quads = (
+            _exp(self.std_quads).gather(1, idx_q) if self.std_quads is not None else None
+        )
         return FractalGeometry(
             cx_cy=_exp(self.cx_cy).gather(1, idx_2),
             cos_phi=_exp(self.cos_phi).gather(1, idx_p),
@@ -42,6 +46,7 @@ class FractalGeometry:
             q_loc=_exp(self.q_loc).gather(1, idx_q),
             depths=_exp(self.depths).gather(1, indices),
             root_id=_exp(self.root_id).gather(1, indices),
+            std_quads=gathered_quads,
         )
 
     def with_depths(self, depths: Tensor) -> "FractalGeometry":
@@ -53,6 +58,7 @@ class FractalGeometry:
             q_loc=self.q_loc,
             depths=depths,
             root_id=self.root_id,
+            std_quads=self.std_quads,
         )
 
     def slice_children(self, child_idx: Tensor) -> "FractalGeometry":
@@ -64,6 +70,7 @@ class FractalGeometry:
             q_loc=self.q_loc[child_idx],
             depths=self.depths[child_idx],
             root_id=self.root_id[child_idx],
+            std_quads=self.std_quads[child_idx] if self.std_quads is not None else None,
         )
 
     def prepend_cls(self) -> "FractalGeometry":
@@ -75,6 +82,11 @@ class FractalGeometry:
             l_active=self.q_loc.shape[-1],
             device=self.depths.device,
         )
+        std_quads = (
+            torch.cat((cls.std_quads, self.std_quads), dim=1)
+            if self.std_quads is not None and cls.std_quads is not None
+            else None
+        )
         return FractalGeometry(
             cx_cy=torch.cat((cls.cx_cy, self.cx_cy), dim=1),
             cos_phi=torch.cat((cls.cos_phi, self.cos_phi), dim=1),
@@ -82,6 +94,7 @@ class FractalGeometry:
             q_loc=torch.cat((cls.q_loc, self.q_loc), dim=1),
             depths=torch.cat((cls.depths, self.depths), dim=1),
             root_id=torch.cat((cls.root_id, self.root_id), dim=1),
+            std_quads=std_quads,
         )
 
     def to_device(self, device: torch.device) -> "FractalGeometry":
@@ -92,6 +105,7 @@ class FractalGeometry:
             q_loc=self.q_loc.to(device=device),
             depths=self.depths.to(device=device),
             root_id=self.root_id.to(device=device),
+            std_quads=self.std_quads.to(device=device) if self.std_quads is not None else None,
         )
 
     @classmethod
@@ -110,6 +124,7 @@ class FractalGeometry:
             q_loc=torch.zeros(batch_size, 1, l_active, dtype=torch.long, device=device),
             depths=torch.zeros(batch_size, 1, dtype=torch.long, device=device),
             root_id=torch.zeros(batch_size, 1, dtype=torch.long, device=device),
+            std_quads=torch.zeros(batch_size, 1, l_active, dtype=torch.long, device=device),
         )
 
 

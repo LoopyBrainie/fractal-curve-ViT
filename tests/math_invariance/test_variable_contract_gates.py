@@ -14,6 +14,7 @@ from fractal_curve_vit.core.constants import (
     CAND_MAX_LEVEL_OVERRIDE_LIMIT,
     CAND_MIN_LEVEL_DEFAULT,
     K_DEFAULT_CAP,
+    ROPE_DEFAULT_GRID_SCALE,
 )
 from fractal_curve_vit.core.contract import (
     FractalViTConfig,
@@ -184,7 +185,7 @@ def test_gate3_no_safety_sink_magic_numbers_outside_constants() -> None:
 
 def test_gate4_overrides_default_none_and_enforce_boundaries() -> None:
     override_fields = [f for f in fields(FractalViTConfig) if f.name.startswith("override_")]
-    assert len(override_fields) == 4
+    assert len(override_fields) == 5
     for f in override_fields:
         assert f.default is None, f"{f.name} must default to None, got {f.default!r}"
         assert f.default_factory is MISSING, f"{f.name} must not define default_factory"
@@ -216,6 +217,10 @@ def test_gate4_overrides_default_none_and_enforce_boundaries() -> None:
         {"override_cand_max_level": 0},
         {"override_cand_max_level": 6},
         {"override_uniform_grid_level": 2},
+        {"override_rope_grid_scale": 0.0},
+        {"override_rope_grid_scale": -4.0},
+        {"override_rope_grid_scale": float("nan")},
+        {"override_rope_grid_scale": float("inf")},
         {"splitter_type": "uniform", "override_num_tokens_k": 16},
         {"splitter_type": "uniform", "override_cand_max_level": 3},
         {"splitter_type": "uniform", "override_uniform_grid_level": 0},
@@ -234,25 +239,59 @@ def test_gate4_overrides_default_none_and_enforce_boundaries() -> None:
     assert sw.static_k == K_DEFAULT_CAP == 64
     assert sw.m_budget == 20
     assert sw.l_active == CAND_MAX_LEVEL_LIMIT == 4
-    assert sw.rope_grid_scale == 16.0
+    assert sw.rope_grid_scale == ROPE_DEFAULT_GRID_SCALE == 16.0
     assert sw.num_internal_cap == 84
+    assert sw.use_attn_measure_bias is False
 
-    # override_cand_max_level=5 allowed
+    # pool="measure" auto-derives use_attn_measure_bias=True when None; explicit bool respected
+    ms_auto = derive_static_spec(FractalViTConfig(**base, pool="measure"))
+    assert ms_auto.use_attn_measure_bias is True
+    ms_off = derive_static_spec(FractalViTConfig(**base, pool="measure", use_attn_measure_bias=False))
+    assert ms_off.use_attn_measure_bias is False
+    cls_on = derive_static_spec(FractalViTConfig(**base, pool="cls", use_attn_measure_bias=True))
+    assert cls_on.use_attn_measure_bias is True
+
+    # override_cand_max_level=5 allowed & rope_grid_scale stays decoupled at 16.0
     lv5 = derive_static_spec(
         FractalViTConfig(dim=80, heads=2, dim_head=40, num_classes=10, depth=1, override_cand_max_level=5)
     )
     assert lv5.cand_max_capacity == 5
     assert lv5.l_active == 5
     assert lv5.num_candidates_cap == 1364
+    assert lv5.rope_grid_scale == ROPE_DEFAULT_GRID_SCALE == 16.0
 
-    # uniform baseline defaults to rope_phys_ratio=1.0
+    # L=5 with dim_head=64 and rope_phys_ratio=0.375 passes C4 (phys=24, topo=40)
+    lv5_c4 = derive_static_spec(
+        FractalViTConfig(
+            dim=192,
+            heads=3,
+            dim_head=64,
+            num_classes=10,
+            depth=1,
+            rope_phys_ratio=0.375,
+            override_cand_max_level=5,
+        )
+    )
+    assert lv5_c4.phys_dim == 24
+    assert lv5_c4.topo_dim == 40
+    assert lv5_c4.dim_per_subspace == 8
+    assert lv5_c4.rope_grid_scale == ROPE_DEFAULT_GRID_SCALE == 16.0
+
+    # Explicit override_rope_grid_scale accepted and propagated
+    gs_custom = derive_static_spec(FractalViTConfig(**base, override_rope_grid_scale=32.0))
+    assert gs_custom.rope_grid_scale == 32.0
+
+    # uniform baseline defaults to rope_phys_ratio=1.0 and shares rope_grid_scale=16.0
     un = derive_static_spec(vit_baseline_config(**base, override_uniform_grid_level=3))
     assert un.static_k == 64
     assert un.m_budget == 20
     assert un.uniform_grid_level == 3
     assert un.phys_dim == 32
     assert un.topo_dim == 0
+    assert un.rope_grid_scale == ROPE_DEFAULT_GRID_SCALE == 16.0
+    assert un.use_attn_measure_bias is False
 
     fr = derive_static_spec(fractal_vit_config(**base, override_num_tokens_k=4))
     assert fr.static_k == 4
     assert fr.m_budget == 0
+    assert fr.rope_grid_scale == ROPE_DEFAULT_GRID_SCALE == 16.0

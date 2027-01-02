@@ -36,6 +36,7 @@ def main() -> None:
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--ema_decay", type=float, default=0.9998)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output_dir", type=Path, default=None)
     parser.add_argument("--resume", choices=("none", "auto"), default="auto")
     parser.add_argument("--save_every", type=int, default=10)
@@ -64,9 +65,11 @@ def main() -> None:
         curves: dict[str, dict] = {}
         for m_val in ELASTIC_M_CHOICES:
             k_eff = 4 + 3 * m_val
-            curves[f"K={k_eff}"] = eval_step(
+            e_m = eval_step(
                 model, imgs, targets, amp_dtype=None, m_eff=torch.tensor(m_val, dtype=torch.long)
             )
+            e_m.pop("p_split_sum", None)
+            curves[f"K={k_eff}"] = e_m
         print(json.dumps({"phase": 3, "config": args.config, "train": t_metrics, "elastic_accuracy_only": curves}))
         return
 
@@ -83,7 +86,7 @@ def main() -> None:
         pool="measure",
     )
     model = FractalCurveViT(cfg)
-    rng = random.Random(42)
+    rng = random.Random(args.seed)
     summary = run_training_loop(
         model,
         train_loader=train_loader,
@@ -97,6 +100,8 @@ def main() -> None:
         resume=args.resume,
         save_every=args.save_every,
         use_compile=args.compile,
+        seed=args.seed,
+        img_size=224,
         m_eff_sampler=lambda _step: torch.tensor(rng.choice(ELASTIC_M_CHOICES), dtype=torch.long),
         eval_m_eff_list=list(ELASTIC_M_CHOICES),
         run_meta={"phase": 3, "dataset": args.dataset, "config": args.config, "aug": args.aug},

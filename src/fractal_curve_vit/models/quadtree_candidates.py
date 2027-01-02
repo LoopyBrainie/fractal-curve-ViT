@@ -23,6 +23,7 @@ from fractal_curve_vit.core.constants import (
     ANOVA_SNR_SCALE,
     CAND_MAX_LEVEL_LIMIT,
     CAND_MIN_LEVEL_DEFAULT,
+    D4_GEOM_TABLE,
     D4_NEXT_TABLE,
     EPS,
     SCORER_RANK_BUDGET,
@@ -41,16 +42,30 @@ def _quadrant_paths(x: Tensor, y: Tensor, max_level: int) -> Tensor:
     return qx + (qy << 1)
 
 
-def _compute_d4_post_states(paths: Tensor, depths: Tensor) -> Tensor:
-    """从 ``init_state = 0 (e)`` 按 ``D4_NEXT_TABLE`` 递推下降 ``depth`` 层后的 post-step 状态。"""
+def _compute_d4_post_states_and_std_quads(
+    paths: Tensor, depths: Tensor
+) -> tuple[Tensor, Tensor]:
+    """从 ``init_state = 0 (e)`` 按 ``D4_NEXT_TABLE`` / ``D4_GEOM_TABLE`` 递推
+    post-step 状态与每层几何映射象限 ``std_quads [N, max_l]``。
+    """
     n, max_l = paths.shape
     state = torch.zeros(n, dtype=torch.long, device=paths.device)
-    lut = D4_NEXT_TABLE.to(device=paths.device, dtype=torch.long)
+    next_lut = D4_NEXT_TABLE.to(device=paths.device, dtype=torch.long)
+    geom_lut = D4_GEOM_TABLE.to(device=paths.device, dtype=torch.long)
+    geom_cols: list[Tensor] = []
     for level in range(max_l):
         active = depths > level
-        next_s = lut[state, paths[:, level].clamp(0, 3)]
+        q_l = paths[:, level].clamp(0, 3)
+        geom_q = geom_lut[state, q_l]
+        geom_cols.append(torch.where(active, geom_q, torch.zeros_like(geom_q)))
+        next_s = next_lut[state, q_l]
         state = torch.where(active, next_s, state)
-    return state
+    std_quads = (
+        torch.stack(geom_cols, dim=-1)
+        if geom_cols
+        else paths.new_empty(n, 0, dtype=torch.long)
+    )
+    return state, std_quads
 
 
 class QuadtreeCandidateGrid(nn.Module):
@@ -152,7 +167,7 @@ class QuadtreeCandidateGrid(nn.Module):
         all_depths = torch.cat(depth_chunks, dim=0)
         all_paths = torch.cat(path_chunks, dim=0)
         all_distances = torch.cat(dist_chunks, dim=0)
-        d4_post_states = _compute_d4_post_states(all_paths, all_depths)
+        d4_post_states, std_quads = _compute_d4_post_states_and_std_quads(all_paths, all_depths)
 
         # hilbert_order: 升序排列索引；hilbert_rank: 每个节点对应的排名 [0..N_cand-1]
         sort_key = all_distances * (max_capacity + 1) + all_depths
@@ -169,6 +184,7 @@ class QuadtreeCandidateGrid(nn.Module):
         self.register_buffer("depths", all_depths, persistent=False)
         self.register_buffer("paths", all_paths, persistent=False)
         self.register_buffer("d4_post_states", d4_post_states, persistent=False)
+        self.register_buffer("std_quads", std_quads, persistent=False)
         self.register_buffer("hilbert_order", hilbert_order, persistent=False)
         self.register_buffer("hilbert_rank", hilbert_rank, persistent=False)
         self.register_buffer("parent_idx", torch.cat(parent_chunks, dim=0), persistent=False)
@@ -251,27 +267,40 @@ def extract_riemann_pyramid_and_anova(
     out_dtype = shared_features.dtype
     top_side = 1 << cand_max_capacity
 
-    # 1. 精确黎曼投影（顶层 μ^(L_cand)），FP32 岛保精度
+    # 1. 精确黎曼投影（顶层 μ^(L_cand)），FP32 岛保精度 + 空间中心化防 float32 灾难性抵消
     with torch.amp.autocast(device_type=device.type, enabled=False):
         feat_fp32 = shared_features.to(dtype=torch.float32)
-        p_h = build_riemann_projection_1d(top_side, feat_h, device=device, dtype=torch.float32)
-        p_w = build_riemann_projection_1d(top_side, feat_w, device=device, dtype=torch.float32)
-        mu_top = torch.einsum("ih,bdhw,jw->bdij", p_h, feat_fp32, p_w)
+        feat_mean = feat_fp32.mean(dim=(2, 3), keepdim=True)
+        feat_c = feat_fp32 - feat_mean
+
+        if feat_h == top_side and feat_w == top_side:
+            mu_top = feat_fp32
+            mu_c_top = feat_c
+            s_top = feat_c.square().sum(dim=1, keepdim=True)
+        else:
+            p_h = build_riemann_projection_1d(top_side, feat_h, device=device, dtype=torch.float32)
+            p_w = build_riemann_projection_1d(top_side, feat_w, device=device, dtype=torch.float32)
+            mu_c_top = torch.einsum("ih,bdhw,jw->bdij", p_h, feat_c, p_w)
+            mu_top = mu_c_top + feat_mean
+            feat_c_sq = feat_c.square().sum(dim=1, keepdim=True)
+            s_top = torch.einsum("ih,bchw,jw->bcij", p_h, feat_c_sq, p_w)
 
         # 2. 逐级 avg_pool2d(2, 2) 望远镜递推（从 L_cand 向下至 min_level）
         mu_by_level: dict[int, Tensor] = {cand_max_capacity: mu_top}
-        s_tree_by_level: dict[int, Tensor] = {
-            cand_max_capacity: mu_top.square().sum(dim=1, keepdim=True)
-        }
+        mu_c_by_level: dict[int, Tensor] = {cand_max_capacity: mu_c_top}
+        s_tree_by_level: dict[int, Tensor] = {cand_max_capacity: s_top}
         for lv in range(cand_max_capacity - 1, cand_min_level - 1, -1):
             mu_by_level[lv] = F.avg_pool2d(mu_by_level[lv + 1], kernel_size=2, stride=2)
+            mu_c_by_level[lv] = F.avg_pool2d(mu_c_by_level[lv + 1], kernel_size=2, stride=2)
             s_tree_by_level[lv] = F.avg_pool2d(s_tree_by_level[lv + 1], kernel_size=2, stride=2)
 
-        # 3. 根能量 E_0（使用 d=cand_min_level 均值）
-        e0 = (
-            s_tree_by_level[cand_min_level].mean(dim=(2, 3)) / float(dim) + EPS
-        )  # [B, 1]
-        denom = (ANOVA_SNR_SCALE * e0).unsqueeze(-1)  # [B, 1, 1]
+        # 3. 严格平移不变中心化全局总方差 V_tot（使用 d=cand_min_level 均值）
+        mu_c_global_sq = (
+            mu_c_by_level[cand_min_level].mean(dim=(2, 3)).square().sum(dim=1, keepdim=True)
+        )
+        s_global = s_tree_by_level[cand_min_level].mean(dim=(2, 3))
+        v_tot = ((s_global - mu_c_global_sq).clamp(min=0.0) / float(dim)) + EPS  # [B, 1]
+        denom = (ANOVA_SNR_SCALE * v_tot).unsqueeze(-1)  # [B, 1, 1]
 
         active_max_tensor = torch.as_tensor(active_max_t, device=device, dtype=torch.long)
 
@@ -279,16 +308,17 @@ def extract_riemann_pyramid_and_anova(
         var_bet_internal_chunks: list[Tensor] = []
         for lv in range(cand_min_level, cand_max_capacity + 1):
             mu_sq = mu_by_level[lv].square().sum(dim=1, keepdim=True)  # [B, 1, S, S]
+            mu_c_sq = mu_c_by_level[lv].square().sum(dim=1, keepdim=True)  # [B, 1, S, S]
             if lv < cand_max_capacity:
-                child_mu_sq = mu_by_level[lv + 1].square().sum(dim=1, keepdim=True)
-                avg_child_mu_sq = F.avg_pool2d(child_mu_sq, kernel_size=2, stride=2)
-                var_bet = (avg_child_mu_sq - mu_sq).clamp(min=0.0)
-                child_var_wit = (s_tree_by_level[lv + 1] - child_mu_sq).clamp(min=0.0)
+                child_mu_c_sq = mu_c_by_level[lv + 1].square().sum(dim=1, keepdim=True)
+                avg_child_mu_c_sq = F.avg_pool2d(child_mu_c_sq, kernel_size=2, stride=2)
+                var_bet = (avg_child_mu_c_sq - mu_c_sq).clamp(min=0.0)
+                child_var_wit = (s_tree_by_level[lv + 1] - child_mu_c_sq).clamp(min=0.0)
                 var_wit = F.avg_pool2d(child_var_wit, kernel_size=2, stride=2).clamp(min=0.0)
                 var_bet_internal_chunks.append(var_bet.flatten(2).squeeze(1))  # [B, S*S]
             else:
-                var_bet = torch.zeros_like(mu_sq)
-                var_wit = torch.zeros_like(mu_sq)
+                var_bet = torch.zeros_like(mu_c_sq)
+                var_wit = torch.zeros_like(mu_c_sq)
 
             e_hat = torch.log1p((mu_sq.flatten(2) / float(dim)) / denom)  # [B, 1, S*S]
             g_bet = torch.log1p((var_bet.flatten(2) / float(dim)) / denom)
@@ -353,8 +383,11 @@ class RegionScorer(nn.Module):
         cand_features: Tensor,
         cand_depths: Tensor,
         polar_stats: Tensor,
+        *,
+        sigma_between: Tensor | None = None,
     ) -> Tensor:
-        """计算候选得分 ``[B, N]``（FP32 输出）。"""
+        """计算候选得分 ``[B, N]``（FP32 输出；支持仅传入前 ``N_int`` 个内部节点）。"""
+        del sigma_between  # 局部率失真先验已由 g_bet 精确编码且严格有界于 [0, ln(1/ANOVA_SNR_SCALE+1)]
         with torch.amp.autocast(device_type=cand_features.device.type, enabled=False):
             f32 = cand_features.to(dtype=torch.float32)
             s32 = polar_stats.to(dtype=torch.float32)
@@ -362,9 +395,10 @@ class RegionScorer(nn.Module):
             mlp_s = self.stat_mlp_out(F.silu(self.stat_mlp_in(s32))).squeeze(-1)
             g_bet = s32[..., 1]
             d_f = cand_depths.to(dtype=torch.float32).unsqueeze(0)
-            rd_prior = self.rd_prior_weight.to(dtype=torch.float32) * (
-                g_bet - d_f * math.log(4.0)
-            )
+            # 局部树背包率失真先验: r_hat_u = ln(1 + 4^{-d_u} * SNR_bet(u))，平坦背景恒为 0
+            area_w = torch.exp2(-2.0 * d_f)
+            r_hat = torch.log1p(torch.expm1(g_bet.clamp(min=0.0)) * area_w)
+            rd_prior = self.rd_prior_weight.to(dtype=torch.float32) * r_hat
             idx = (cand_depths - self.min_level).clamp(0, self.max_capacity - self.min_level)
             d_bias = self.depth_bias(idx).to(dtype=torch.float32).squeeze(-1).unsqueeze(0)
             return sph + mlp_s + rd_prior + d_bias
@@ -400,6 +434,10 @@ class UniformGridGenerator(nn.Module):
     @property
     def d4_post_states(self) -> Tensor:
         return self.grid.d4_post_states
+
+    @property
+    def std_quads(self) -> Tensor:
+        return self.grid.std_quads
 
     @property
     def hilbert_order(self) -> Tensor:

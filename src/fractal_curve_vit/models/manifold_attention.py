@@ -83,12 +83,16 @@ class ManifoldNativeAttention(nn.Module):
         # 逐头可学习对数温度 log_tau_h（1D 参数自动归入 no_decay）
         self.log_tau = nn.Parameter(torch.zeros(heads, dtype=torch.float32))
 
-        # 可选注意力测度斜率 μ_h 与 CLS 偏置 b_cls_h（1D 参数自动入 no_decay）
+        # 可选注意力测度斜率同伦参数 μ_eff = beta * (1 + delta_mu_h) 与 CLS 偏置 b_cls_h（1D 自动入 no_decay）
         if use_attn_measure_bias:
-            self.mu_h: nn.Parameter | None = nn.Parameter(torch.zeros(heads, dtype=torch.float32))
-            self.b_cls_h: nn.Parameter | None = nn.Parameter(torch.zeros(heads, dtype=torch.float32))
+            self.delta_mu_h: nn.Parameter | None = nn.Parameter(
+                torch.zeros(heads, dtype=torch.float32)
+            )
+            self.b_cls_h: nn.Parameter | None = nn.Parameter(
+                torch.zeros(heads, dtype=torch.float32)
+            )
         else:
-            self.mu_h = None
+            self.delta_mu_h = None
             self.b_cls_h = None
 
         # 可选无折点森林测地 ALiBi 斜率参数 alpha_h（-softplus(alpha_h) * d_forest）
@@ -158,20 +162,34 @@ class ManifoldNativeAttention(nn.Module):
         rms_inv = torch.rsqrt(energy + EPS).unsqueeze(-1).unsqueeze(-1)
         return (masked * rms_inv).reshape(b, h, n, d_t)
 
-    def _apply_dual_rope(self, x: Tensor, geom: FractalGeometry) -> Tensor:
-        """对 ``[B, H, N, dim_head]`` 施加物理 2D RoPE 与 8 态 D4 拓扑 RoPE。"""
+    def _apply_dual_rope(
+        self,
+        x: Tensor,
+        geom: FractalGeometry,
+        topo_cos_sin: tuple[Tensor, Tensor] | None = None,
+    ) -> Tensor:
+        """对 ``[B, H, N, dim_head]`` 施加物理 2D RoPE 与 8 态 D4 拓扑 RoPE（支持共享 ``cos/sin``）。"""
         if self.rope_cartesian is None and self.rope_fractal is None:
             return x
         if self.rope_cartesian is not None and self.rope_fractal is not None:
             x_phys = self.rope_cartesian.apply_rotation(
                 x[..., : self.phys_dim], geom.cos_phi, geom.sin_phi
             )
-            x_topo = self.rope_fractal(x[..., self.phys_dim :], geom.q_loc, geom.depths)
+            if topo_cos_sin is not None:
+                x_topo = self.rope_fractal.apply_precomputed(
+                    x[..., self.phys_dim :], topo_cos_sin[0], topo_cos_sin[1]
+                )
+            else:
+                x_topo = self.rope_fractal(
+                    x[..., self.phys_dim :], geom.q_loc, geom.depths, std_quads=geom.std_quads
+                )
             return torch.cat((x_phys, x_topo), dim=-1)
         if self.rope_cartesian is not None:
             return self.rope_cartesian.apply_rotation(x, geom.cos_phi, geom.sin_phi)
         assert self.rope_fractal is not None
-        return self.rope_fractal(x, geom.q_loc, geom.depths)
+        if topo_cos_sin is not None:
+            return self.rope_fractal.apply_precomputed(x, topo_cos_sin[0], topo_cos_sin[1])
+        return self.rope_fractal(x, geom.q_loc, geom.depths, std_quads=geom.std_quads)
 
     def _prepare_qk(
         self,
@@ -179,10 +197,13 @@ class ManifoldNativeAttention(nn.Module):
         geom: FractalGeometry,
         *,
         query_only: bool = False,
+        key_only: bool = False,
     ) -> Tensor | tuple[Tensor, Tensor, Tensor]:
         """共享私有 QK 制备核（供 ``forward`` 与 ``probe_child_weights`` 同源复用）。
 
-        ``query_only=True`` 时仅计算并返回已归一化与 RoPE 旋转的 ``q [B, H, N, dim_head]``。
+        - ``query_only=True`` 时仅计算并返回已归一化与 RoPE 旋转的 ``q``；
+        - ``key_only=True`` 时仅计算并返回已归一化与 RoPE 旋转的 ``k``；
+        - 全量 QKV 分支内 ``Q`` 与 ``K`` 共享单次拓扑 ``(cos_t, sin_t)`` 计算。
         """
         bsz, length, _ = u.shape
         if query_only:
@@ -190,29 +211,53 @@ class ManifoldNativeAttention(nn.Module):
             q = F.linear(u, w_q).reshape(bsz, length, self.heads, self.dim_head).transpose(1, 2)
             q = self._split_field_active_qk_norm(q, geom.depths)
             return self._apply_dual_rope(q, geom)
+        if key_only:
+            w_k = self.qkv.weight[self.inner_dim : 2 * self.inner_dim]
+            k = F.linear(u, w_k).reshape(bsz, length, self.heads, self.dim_head).transpose(1, 2)
+            k = self._split_field_active_qk_norm(k, geom.depths)
+            return self._apply_dual_rope(k, geom)
 
         qkv = self.qkv(u).reshape(bsz, length, 3, self.heads, self.dim_head)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).contiguous().unbind(0)
         q = self._split_field_active_qk_norm(q, geom.depths)
         k = self._split_field_active_qk_norm(k, geom.depths)
-        q = self._apply_dual_rope(q, geom)
-        k = self._apply_dual_rope(k, geom)
+        topo_cs = (
+            self.rope_fractal.precompute_cos_sin(
+                geom.q_loc, geom.depths, std_quads=geom.std_quads
+            )
+            if self.rope_fractal is not None
+            else None
+        )
+        q = self._apply_dual_rope(q, geom, topo_cos_sin=topo_cs)
+        k = self._apply_dual_rope(k, geom, topo_cos_sin=topo_cs)
         return q, k, v
 
-    def _build_measure_bias(self, depths: Tensor, device: torch.device) -> Tensor | None:
-        """构建 ``-μ_h · d_j · ln 4`` 及规范 CLS 面积锚定 ``[B, H, 1, S]``。"""
-        if self.mu_h is None or self.b_cls_h is None:
+    def _build_measure_bias(
+        self,
+        depths: Tensor,
+        device: torch.device,
+        measure_beta: Tensor | None = None,
+    ) -> Tensor | None:
+        """构建 ``-μ_eff · d_j · ln 4``（``μ_eff = β·(1+Δμ_h)``）及规范 CLS 面积锚定 ``[B, H, 1, S]``。"""
+        if self.delta_mu_h is None or self.b_cls_h is None:
             return None
         with torch.amp.autocast(device_type=device.type, enabled=False):
             d_long = depths.to(device=device, dtype=torch.long)
             is_patch = d_long >= 1
             is_cls = d_long == 0
             log4 = math.log(4.0)
-            mu = self.mu_h.to(device=device, dtype=torch.float32).view(1, self.heads, 1)
+            beta = (
+                torch.tensor(1.0, device=device, dtype=torch.float32)
+                if measure_beta is None
+                else measure_beta.to(device=device, dtype=torch.float32)
+            )
+            mu = (
+                beta * (1.0 + self.delta_mu_h.to(device=device, dtype=torch.float32))
+            ).view(1, self.heads, 1)
             b_cls = self.b_cls_h.to(device=device, dtype=torch.float32).view(1, self.heads, 1)
 
             patch_term = -mu * (d_long.clamp(min=0).to(torch.float32) * log4).unsqueeze(1)
-            # 规范 CLS 面积锚定: -μ_h * (d_ref * ln 4 - ln R_0) + b_cls_h
+            # 规范 CLS 面积锚定: -μ_eff * (d_ref * ln 4 - ln R_0) + b_cls_h
             d_ref = float(max(0, self.cand_max_capacity - 1))
             area = torch.where(
                 is_patch,
@@ -232,6 +277,7 @@ class ManifoldNativeAttention(nn.Module):
         attention_mask: Tensor | None,
         tree_dist: Tensor | None,
         q: Tensor,
+        measure_beta: Tensor | None = None,
     ) -> Tensor | None:
         additive: Tensor | None = None
         if self.alpha_h is not None:
@@ -241,7 +287,7 @@ class ManifoldNativeAttention(nn.Module):
             )
             additive = (-slope * dist.to(device=q.device, dtype=torch.float32)).to(dtype=q.dtype)
 
-        m_bias = self._build_measure_bias(geom.depths, q.device)
+        m_bias = self._build_measure_bias(geom.depths, q.device, measure_beta=measure_beta)
         if m_bias is not None:
             m_cast = m_bias.to(dtype=q.dtype)
             additive = m_cast if additive is None else additive + m_cast
@@ -261,12 +307,15 @@ class ManifoldNativeAttention(nn.Module):
         geom: FractalGeometry,
         attention_mask: Tensor | None = None,
         tree_dist: Tensor | None = None,
+        measure_beta: Tensor | None = None,
     ) -> Tensor:
         bsz, length, _ = x.shape
         q, k, v = self._prepare_qk(x, geom, query_only=False)
         tau = self._head_tau(q.device).to(dtype=q.dtype)
         q = q * tau
-        additive = self._build_additive_bias(geom, attention_mask, tree_dist, q)
+        additive = self._build_additive_bias(
+            geom, attention_mask, tree_dist, q, measure_beta=measure_beta
+        )
         mixed = F.scaled_dot_product_attention(
             q,
             k,

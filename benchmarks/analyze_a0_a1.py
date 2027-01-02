@@ -124,7 +124,12 @@ def load_metrics_jsonl(
         val_top1 = float(ev.get("top1", 0.0)) * 100.0
         val_top5 = float(ev.get("top5", 0.0)) * 100.0
         ips = max(float(raw.get("img_per_sec", 0.0)), 1e-6)
-        ep_min = (float(images_per_epoch) / ips) / 60.0
+        if "train_sec" in raw and "eval_sec" in raw:
+            ep_min = (float(raw["train_sec"]) + float(raw["eval_sec"])) / 60.0
+        elif "train_sec" in raw:
+            ep_min = float(raw["train_sec"]) / 60.0
+        else:
+            ep_min = (float(images_per_epoch) / ips) / 60.0
         cum_min += ep_min
         raw_dd = ev.get("depth_distribution") or {}
         depth_dist = {int(k): float(v) for k, v in raw_dd.items()}

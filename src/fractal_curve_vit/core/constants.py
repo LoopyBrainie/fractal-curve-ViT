@@ -85,11 +85,24 @@ ANOVA_SNR_SCALE: Final[float] = 0.01
 #: RegionScorer 自适应低秩球面瓶颈预算（r = min(16, max(1, floor(budget / D)))）
 SCORER_RANK_BUDGET: Final[int] = 8192
 
-#: 2D D4 对称 3×3 分数平滑核参数量（中心 Δw_0、正交邻 Δw_1、对角邻 Δw_2）
-D4_SMOOTHER_KERNEL_PARAMS: Final[int] = 3
+#: 2D D4 对称 3×3 分数平滑核参数量（单位直流约束消除中心冗余自由度：正交邻 a_1、对角邻 a_2）
+D4_SMOOTHER_KERNEL_PARAMS: Final[int] = 2
+
+#: 2D D4 对称平滑核 logit 初始值（sigmoid(-4)/16 ≈ 0.001124，w_0 ≈ 0.991 近似恒等起步且梯度非零）
+D4_SMOOTHER_LOGIT_INIT: Final[float] = -4.0
 
 #: 2 步幂等子树 LogMeanExp 回传温度
 TREE_DP_TAU: Final[float] = 0.25
+
+#: 差分 softplus 递推前缀包络 Soft-Min 温度
+TREE_ENVELOPE_TAU: Final[float] = 0.10
+
+#: RoPE 物理坐标默认解耦网格缩放基准（与 cand_max_capacity 解耦，消除 Uniform/H1SS 与 L4/L5 2× 频率混杂）
+ROPE_DEFAULT_GRID_SCALE: Final[float] = 16.0
+
+#: ModelEMA 动态预热分子/分母常数 d_t = min(d, (1 + t) / (10 + t))
+EMA_WARMUP_NUMERATOR: Final[float] = 1.0
+EMA_WARMUP_DENOMINATOR: Final[float] = 10.0
 
 #: Newton-Bisection 退火起止温度
 SPLITTER_TEMP_START: Final[float] = 1.0
@@ -301,7 +314,12 @@ __all__ = [
     "ANOVA_SNR_SCALE",
     "SCORER_RANK_BUDGET",
     "D4_SMOOTHER_KERNEL_PARAMS",
+    "D4_SMOOTHER_LOGIT_INIT",
     "TREE_DP_TAU",
+    "TREE_ENVELOPE_TAU",
+    "ROPE_DEFAULT_GRID_SCALE",
+    "EMA_WARMUP_NUMERATOR",
+    "EMA_WARMUP_DENOMINATOR",
     "SPLITTER_TEMP_START",
     "SPLITTER_TEMP_END",
     "SPLITTER_NOISE_START",

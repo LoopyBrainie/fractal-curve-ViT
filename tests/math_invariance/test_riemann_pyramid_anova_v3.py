@@ -100,3 +100,30 @@ def test_patch_embed_forward_shapes_no_bn() -> None:
     assert x_all.shape == (2, 340, 64)
     assert polar_stats.shape == (2, 340, 3)
     assert sig_bet.shape == (2, 84)
+
+
+def test_anova_dc_shift_invariance_and_224_subpatch_g_wit() -> None:
+    """Centered ANOVA: +50.0 DC 平移下 polar_stats[..., 1:] 严格不变 (< 1e-5)；
+    56×56 亚块高频棋盘下 d=3 的 g_wit > 0。
+    """
+    torch.manual_seed(42)
+    grid = QuadtreeCandidateGrid(min_level=1, max_capacity=4)
+    feat = torch.randn(2, 16, 16, 16, dtype=torch.float32)
+    _, _, stats_0, sig_bet_0 = extract_riemann_pyramid_and_anova(feat, 1, 4, 4)
+    _, _, stats_shift, sig_bet_shift = extract_riemann_pyramid_and_anova(
+        feat + 50.0, 1, 4, 4
+    )
+    assert (stats_0[..., 1:] - stats_shift[..., 1:]).abs().max().item() < 1e-5
+    assert (sig_bet_0 - sig_bet_shift).abs().max().item() < 1e-4
+
+    # 224×224 Stem 输出 56×56（每 16×16 网格含 >1 像素高频交替棋盘）
+    yy, xx = torch.meshgrid(
+        torch.arange(56, dtype=torch.float32),
+        torch.arange(56, dtype=torch.float32),
+        indexing="ij",
+    )
+    checker = ((yy.long() + xx.long()) % 2).float() * 2.0 - 1.0
+    feat_56 = checker.view(1, 1, 56, 56).expand(2, 16, 56, 56).contiguous()
+    _, _, stats_56, _ = extract_riemann_pyramid_and_anova(feat_56, 1, 4, 5)
+    d3_mask = grid.depths == 3
+    assert (stats_56[:, d3_mask, 2] > 0.0).all()

@@ -46,6 +46,8 @@ _ALLOWED_SYNC_FUNCS = {
     ("utils/nan_guard.py", "is_healthy"),
     ("training.py", "train_step"),
     ("training.py", "eval_step"),
+    ("training.py", "extract_model_telemetry"),
+    ("training.py", "load_state_dict"),
     ("training.py", "_compute_hard_pairwise_iou"),
     ("training.py", "_compute_depth_stratified_spatial_kl"),
 }

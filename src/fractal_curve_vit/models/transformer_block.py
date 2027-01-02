@@ -82,12 +82,15 @@ class FractalTransformerBlock(nn.Module):
         geom: FractalGeometry,
         attention_mask: Tensor | None = None,
         tree_dist: Tensor | None = None,
+        measure_beta: Tensor | None = None,
     ) -> Tensor:
         valid = (geom.depths >= 0).to(dtype=x.dtype).unsqueeze(-1)
         g_attn = self.gamma_attn.to(dtype=x.dtype)
         g_ffn = self.gamma_ffn.to(dtype=x.dtype)
 
-        attn_out = self.attention(self.norm1(x), geom, attention_mask, tree_dist)
+        attn_out = self.attention(
+            self.norm1(x), geom, attention_mask, tree_dist, measure_beta=measure_beta
+        )
         mid = x + self.drop_path(attn_out * g_attn) * valid
         ff_out = self.ff(mid)
         return mid + self.drop_path(ff_out * g_ffn) * valid
@@ -127,7 +130,7 @@ class FractalTransformerBlock(nn.Module):
         tau = self.attention._head_tau(q.device).to(dtype=q.dtype)
         q = q * tau * self.attention.scale
 
-        # 展平 [B, N_int*4, D] 共享私有 _prepare_qk 计算 K
+        # 展平 [B, N_int*4, D] 共享私有 _prepare_qk(key_only=True) 仅计算 K
         u_ch = self.norm1(x_children_detached).reshape(bsz, n_int * four, dim)
         g_flat = FractalGeometry(
             cx_cy=child_geom.cx_cy.reshape(n_int * four, 2).unsqueeze(0).expand(bsz, -1, -1),
@@ -136,8 +139,13 @@ class FractalTransformerBlock(nn.Module):
             q_loc=child_geom.q_loc.reshape(n_int * four, -1).unsqueeze(0).expand(bsz, -1, -1),
             depths=child_geom.depths.reshape(n_int * four).unsqueeze(0).expand(bsz, -1),
             root_id=child_geom.root_id.reshape(n_int * four).unsqueeze(0).expand(bsz, -1),
+            std_quads=(
+                child_geom.std_quads.reshape(n_int * four, -1).unsqueeze(0).expand(bsz, -1, -1)
+                if child_geom.std_quads is not None
+                else None
+            ),
         )
-        _, k_flat, _ = self.attention._prepare_qk(u_ch, g_flat, query_only=False)
+        k_flat = self.attention._prepare_qk(u_ch, g_flat, key_only=True)
         k = k_flat.view(bsz, self.attention.heads, n_int, four, self.attention.dim_head)
 
         # 点积 -> [B, H, N_int, 4]，同深度兄弟 -μ_h·d·ln4 与 d_forest(d=0, c_q)≡0 严格抵消

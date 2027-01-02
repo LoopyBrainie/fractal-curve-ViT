@@ -43,7 +43,10 @@ from fractal_curve_vit.models.hilbert_splitter import (
     SplitDecision,
     attach_ste2c_counterfactual,
 )
-from fractal_curve_vit.models.manifold_attention import attention_mask_from_depths
+from fractal_curve_vit.models.manifold_attention import (
+    _rms_norm_param_free,
+    attention_mask_from_depths,
+)
 from fractal_curve_vit.models.patch_embed import HilbertNativePatchEmbed
 from fractal_curve_vit.models.quadtree_candidates import (
     QuadtreeCandidateGrid,
@@ -92,7 +95,7 @@ class RadonNikodymMeasurePool(nn.Module):
         valid = leaf_depths >= 1
         with torch.amp.autocast(device_type=tokens.device.type, enabled=False):
             t32 = tokens.to(dtype=torch.float32)
-            s = self.w2(F.silu(self.w1(t32)))  # [B, K, G]
+            s = self.w2(F.silu(self.w1(_rms_norm_param_free(t32))))  # [B, K, G]
             beta = measure_beta.to(device=tokens.device, dtype=torch.float32)
             d_f = leaf_depths.clamp(min=0).to(dtype=torch.float32).unsqueeze(-1)
             logits = s - beta * d_f * math.log(4.0)
@@ -180,6 +183,11 @@ class FractalCurveViT(nn.Module):
         )
         self.register_buffer("geom_depths", active_grid.depths.clone(), persistent=False)
         self.register_buffer("geom_root_id", active_grid.root_id.clone(), persistent=False)
+        self.register_buffer(
+            "geom_std_quads",
+            active_grid.std_quads[:, : static_spec.l_active].clone(),
+            persistent=False,
+        )
 
         # Stage 5: 无偏置主干
         self.blocks = nn.ModuleList(
@@ -194,7 +202,7 @@ class FractalCurveViT(nn.Module):
                     drop_path=static_spec.drop_path_rates[i],
                     ffn_type=config.ffn_type,
                     use_tree_bias=config.use_tree_bias,
-                    use_attn_measure_bias=config.use_attn_measure_bias,
+                    use_attn_measure_bias=static_spec.use_attn_measure_bias,
                     align_gelu_variance=config.align_gelu_variance,
                 )
                 for i in range(config.depth)
@@ -248,6 +256,7 @@ class FractalCurveViT(nn.Module):
             q_loc=self.geom_q_loc,
             depths=self.geom_depths,
             root_id=self.geom_root_id,
+            std_quads=self.geom_std_quads,
         )
 
     def apply_step_schedule(self, schedule: TrainStepSchedule) -> None:
@@ -307,14 +316,22 @@ class FractalCurveViT(nn.Module):
             assert self.candidate_splitter is not None
             grid = self.candidate_grid
 
-            # Stage 1: Stem + 精确黎曼金字塔 + 32 态 FractalFrameFiLM
-            x_all, polar_stats, sigma_between = self.patch_embed(
-                images, grid, runtime.active_max_t
+            # Stage 1: Stem + 精确黎曼金字塔 + 32 态 FractalFrameFiLM（同时输出 Pre-FiLM .detach() :n_int 特征）
+            x_all, polar_stats, sigma_between, normed_int_det = (
+                self.patch_embed.forward_with_internal_pre_film(
+                    images, grid, runtime.active_max_t
+                )
             )
 
-            # Stage 2: 构造性四叉树划分（运行态小图掩码）
+            # Stage 2: 构造性四叉树划分（仅对前 n_int 内部节点打分 + 运行态小图掩码）
+            n_int = grid.num_internal
             active_int_mask = grid.internal_depths < runtime.active_max_t
-            raw_scores = self.region_scorer(x_all, grid.depths, polar_stats)
+            raw_scores = self.region_scorer(
+                normed_int_det,
+                grid.depths[:n_int],
+                polar_stats[:, :n_int],
+                sigma_between=sigma_between,
+            )
             decision: SplitDecision = self.candidate_splitter(
                 raw_scores,
                 grid,
@@ -349,7 +366,13 @@ class FractalCurveViT(nn.Module):
                     probe_prior = probe_prior / probe_prior.sum(dim=-1, keepdim=True).clamp(min=EPS)
 
                 w_ch = block0.probe_child_weights(x_ch, child_geom, probe_tok, probe_prior)
-                x_tokens = attach_ste2c_counterfactual(x_all, decision, w_ch, grid)
+                scale_by_lc = (
+                    self.config.pool == "cls"
+                    and not self.static_spec.use_attn_measure_bias
+                )
+                x_tokens = attach_ste2c_counterfactual(
+                    x_all, decision, w_ch, grid, scale_by_leaf_count=scale_by_lc
+                )
             else:
                 x_tokens = x_leaves
 
@@ -373,9 +396,12 @@ class FractalCurveViT(nn.Module):
         tree_dist = tree_geodesic_distance(seq_geom) if self.use_tree_bias else None
 
         # Stage 5: 主干
+        attn_measure_beta = self.measure_beta if self.pool == "measure" else None
         hidden = tokens
         for block in self.blocks:
-            hidden = block(hidden, seq_geom, attn_mask, tree_dist)
+            hidden = block(
+                hidden, seq_geom, attn_mask, tree_dist, measure_beta=attn_measure_beta
+            )
 
         # Stage 6: 池化与 FP32 分类头
         pool_weights_out: Tensor | None = None
